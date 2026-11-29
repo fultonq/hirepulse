@@ -13,7 +13,8 @@ role approvals, an append-only audit log, and pipeline reporting.
 ```sh
 cp .env.example .env            # then replace every change-me value (openssl rand -base64 32)
 set -a; . ./.env; set +a        # export the variables for deploy.sh
-scripts/deploy.sh               # build, start DB, migrate, start app/web, verify /readyz
+scripts/deploy.sh               # pull APP_VERSION images, start DB, migrate, start app/web, verify /readyz
+scripts/deploy.sh --build       # alternative: build the images from this checkout instead of pulling
 
 # Create the first administrator (prompted password must meet the policy):
 docker compose -f docker-compose.prod.yml exec app php scripts/create-admin.php \
@@ -23,6 +24,11 @@ docker compose -f docker-compose.prod.yml exec app php scripts/create-admin.php 
 Inside the production image `shell_exec` is disabled, so the hidden password prompt falls back to
 echoing input; prefer `read -rs HIREPULSE_ADMIN_PASSWORD; export HIREPULSE_ADMIN_PASSWORD` and pass it
 with `exec -e HIREPULSE_ADMIN_PASSWORD app php scripts/create-admin.php ...`.
+
+By default `deploy.sh` pulls `ghcr.io/fultonq/hirepulse-app` and `hirepulse-web` at the release tag in
+`APP_VERSION` (e.g. `v1.0.0`; there is deliberately no `latest` tag). To upgrade, change `APP_VERSION`
+and run it again: migrations are applied before the new containers start. Override `APP_IMAGE` /
+`WEB_IMAGE` to deploy from another registry.
 
 The UI is published on `HTTP_BIND:HTTP_PORT` (default `127.0.0.1:8080`). Put a TLS-terminating
 reverse proxy or load balancer in front of it and set `APP_URL` to the public origin.
