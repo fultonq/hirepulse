@@ -79,7 +79,8 @@ notes_body="$(awk -v v="$version" '
 [ -n "$(printf '%s' "$notes_body" | tr -d '[:space:]')" ] \
   || die "CHANGELOG.md has no non-empty '## $version' section"
 
-echo "    branch main @ $(git rev-parse --short HEAD), previous release: ${latest:+v$latest}${latest:-none}"
+previous="${latest:+v$latest}"
+echo "    branch main @ $(git rev-parse --short HEAD), previous release: ${previous:-none}"
 
 if $dry_run; then
   echo

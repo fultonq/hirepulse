@@ -72,6 +72,19 @@ the secret scan and the full test suite against MySQL 8.4; then builds both imag
 with Trivy (failing on fixable HIGH/CRITICAL), smoke-tests the read-only containers, and
 publishes to GHCR on pushes to `main` and version tags.
 
+## Releasing
+
+```sh
+# 1. Add a "## 1.0.2 — YYYY-MM-DD" section to CHANGELOG.md (it becomes the release notes).
+scripts/release.sh 1.0.2 --dry-run   # 2. run every check, preview notes, change nothing
+scripts/release.sh 1.0.2             # 3. release
+```
+
+From an up-to-date, clean `main` (only `CHANGELOG.md` may be modified), the script sets `APP_VERSION`
+in `.env.example`, runs the local gates, commits, pushes, tags, waits for the tag's CI run (which scans
+and publishes the images), checks the images are publicly pullable, and then creates the GitHub release.
+If CI fails, no release is created; fix forward on `main` and release the next patch version.
+
 ## Configuration
 
 | Variable | Default | Purpose |
