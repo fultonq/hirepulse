@@ -30,6 +30,10 @@ STOPSIGNAL SIGQUIT
 CMD ["php-fpm", "--nodaemonize"]
 
 FROM ${NGINX_IMAGE} AS web
+# Apply Alpine security fixes newer than the base image (it ships as non-root uid 101).
+USER root
+RUN apk upgrade --no-cache
+USER 101
 COPY docker/nginx/default.conf /etc/nginx/conf.d/default.conf
 COPY docker/nginx/security-headers.conf /etc/nginx/snippets/security-headers.conf
 COPY public/index.html /usr/share/nginx/html/index.html
