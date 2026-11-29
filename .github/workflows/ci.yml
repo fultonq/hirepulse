@@ -1,0 +1,121 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Pin scanner versions; bump deliberately. Consider pinning by digest as well.
+  TRIVY_IMAGE: aquasec/trivy:0.65.0
+
+jobs:
+  verify:
+    name: Lint, static gates and tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_DATABASE: hirepulse_test
+          MYSQL_USER: hirepulse
+          MYSQL_PASSWORD: ci-only-password
+          MYSQL_ROOT_PASSWORD: ci-only-root-password
+        ports: ["3306:3306"]
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 --silent"
+          --health-interval=5s --health-timeout=5s --health-retries=20
+    env:
+      APP_ENV: testing
+      DB_HOST: 127.0.0.1
+      DB_PORT: "3306"
+      DB_NAME: hirepulse_test
+      DB_USER: hirepulse
+      DB_PASS: ci-only-password
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Toolchain versions
+        run: php --version && php -m | grep -Ei 'pdo_mysql|mbstring' && python3 --version
+
+      - name: PHP syntax check
+        run: find app public scripts tests -name '*.php' -print0 | xargs -0 -n1 -P4 php -l > /dev/null
+
+      - name: Python compile check
+        run: python3 -m py_compile tests/static_check.py scripts/secret_scan.py
+
+      - name: Shell script check
+        run: sh -n scripts/deploy.sh
+
+      - name: Static release checks
+        run: python3 tests/static_check.py
+
+      - name: Secret pattern scan
+        run: python3 scripts/secret_scan.py
+
+      - name: Unit and integration tests
+        run: php tests/run.php
+
+  image:
+    name: Build, scan and publish images
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Build images
+        run: |
+          docker build --pull --target app -t hirepulse-app:ci .
+          docker build --pull --target web -t hirepulse-web:ci .
+
+      - name: Vulnerability scan (fails on fixable HIGH/CRITICAL)
+        run: |
+          for image in hirepulse-app:ci hirepulse-web:ci; do
+            docker run --rm -v /var/run/docker.sock:/var/run/docker.sock "$TRIVY_IMAGE" \
+              image --exit-code 1 --severity HIGH,CRITICAL --ignore-unfixed --no-progress "$image"
+          done
+
+      - name: Smoke test containers
+        run: |
+          docker network create hp-smoke
+          docker run -d --name app --network hp-smoke --read-only --tmpfs /tmp --cap-drop ALL \
+            --security-opt no-new-privileges:true -e APP_ENV=production -e DB_HOST=unused \
+            -e DB_NAME=x -e DB_USER=x hirepulse-app:ci
+          docker run -d --name web --network hp-smoke --read-only --tmpfs /tmp --cap-drop ALL \
+            --security-opt no-new-privileges:true -p 8080:8080 hirepulse-web:ci
+          for i in $(seq 1 20); do curl -fsS http://127.0.0.1:8080/healthz && break; sleep 1; done
+          curl -fsS http://127.0.0.1:8080/healthz | grep -q '"ok"'
+          # No database is attached, so readiness must report 503.
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/readyz)" = "503"
+          curl -fsSI http://127.0.0.1:8080/ | grep -qi 'content-security-policy'
+
+      - name: Publish to GHCR
+        if: github.event_name == 'push'
+        env:
+          REGISTRY: ghcr.io/${{ github.repository_owner }}
+          VERSION: ${{ github.ref_type == 'tag' && github.ref_name || github.sha }}
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          owner="$(echo "$REGISTRY" | tr '[:upper:]' '[:lower:]')"
+          for name in app web; do
+            docker tag "hirepulse-$name:ci" "$owner/hirepulse-$name:$VERSION"
+            docker push "$owner/hirepulse-$name:$VERSION"
+          done
