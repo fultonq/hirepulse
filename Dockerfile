@@ -7,7 +7,8 @@
 # For reproducible builds, pin the base images by digest (image@sha256:...) in CI.
 
 ARG PHP_IMAGE=php:8.4-fpm-alpine
-ARG NGINX_IMAGE=nginxinc/nginx-unprivileged:1.30-alpine
+# nginx mainline (recommended by nginx for general use; receives security fixes first).
+ARG NGINX_IMAGE=nginxinc/nginx-unprivileged:1.31-alpine
 
 FROM ${PHP_IMAGE} AS app
 RUN set -eux; \
