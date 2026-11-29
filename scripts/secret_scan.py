@@ -6,6 +6,7 @@ Usage: python3 scripts/secret_scan.py [path ...]   (defaults to the repository r
 from __future__ import annotations
 
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -26,27 +27,45 @@ PATTERNS = {
 }
 
 
+def candidate_files(roots: list[Path]) -> list[Path]:
+    """Files that would be committed: tracked or untracked-but-not-ignored when inside a git
+    work tree (so a local, gitignored .env is fine); every file otherwise."""
+    try:
+        out = subprocess.run(
+            ["git", "-C", str(ROOT), "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+            check=True, capture_output=True,
+        ).stdout.decode()
+        tracked = {(ROOT / f).resolve() for f in out.split("\0") if f}
+    except (OSError, subprocess.CalledProcessError):
+        tracked = None
+    files: list[Path] = []
+    for root in roots:
+        for path in sorted(root.rglob("*") if root.is_dir() else [root]):
+            if path.is_file() and (tracked is None or path.resolve() in tracked):
+                files.append(path)
+    return files
+
+
 def main(args: list[str]) -> int:
     roots = [Path(a).resolve() for a in args] or [ROOT]
     findings: list[str] = []
-    for root in roots:
-        for path in sorted(root.rglob("*") if root.is_dir() else [root]):
-            if not path.is_file() or any(part in SKIP_DIRS for part in path.parts):
-                continue
-            rel = path.relative_to(ROOT).as_posix() if path.is_relative_to(ROOT) else str(path)
-            if rel in SKIP_FILES:
-                continue
-            if path.name == ".env" or (path.name.startswith(".env.") and path.name != ".env.example"):
-                findings.append(f"{rel}: environment file must not be committed")
-                continue
-            try:
-                text = path.read_text(encoding="utf-8")
-            except (UnicodeDecodeError, OSError):
-                continue
-            for lineno, line in enumerate(text.splitlines(), 1):
-                for label, pattern in PATTERNS.items():
-                    if pattern.search(line):
-                        findings.append(f"{rel}:{lineno}: possible {label}")
+    for path in candidate_files(roots):
+        if not path.is_file() or any(part in SKIP_DIRS for part in path.parts):
+            continue
+        rel = path.relative_to(ROOT).as_posix() if path.is_relative_to(ROOT) else str(path)
+        if rel in SKIP_FILES:
+            continue
+        if path.name == ".env" or (path.name.startswith(".env.") and path.name != ".env.example"):
+            findings.append(f"{rel}: environment file must not be committed")
+            continue
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (UnicodeDecodeError, OSError):
+            continue
+        for lineno, line in enumerate(text.splitlines(), 1):
+            for label, pattern in PATTERNS.items():
+                if pattern.search(line):
+                    findings.append(f"{rel}:{lineno}: possible {label}")
     if findings:
         print("Secret scan FAILED:", *findings, sep="\n  ")
         return 1
