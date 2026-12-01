@@ -8,6 +8,7 @@ use App\Controllers\Concerns\ReportQueries;
 use App\Core\JsonResponse;
 use App\Core\Request;
 use App\Core\Response;
+use App\Services\KaplanMeier;
 use App\Services\ReportPeriod;
 
 /**
@@ -19,6 +20,8 @@ use App\Services\ReportPeriod;
  *   - the time-to-hire of the period's hires decomposed into the stage waits, each attributed to the
  *     owner of the next action (HR, HR manager, HRMIS), plus the posting lag before the first application
  *   - candidates stalled in a stage right now
+ *   - Kaplan–Meier time-to-fill for positions opened in the period, counting still-open positions
+ *     (and ones closed unfilled) as censored instead of leaving them out
  *
  * Attribution model: time a candidate spends *in* a stage is time spent waiting for the owner of the
  * step that moves them on. The mapping lives in STAGES and can be adapted to an organisation's process.
@@ -221,7 +224,180 @@ final class TimeToFillController
             'position_types' => $positionTypes,
             'slow_positions' => array_slice($slow, 0, 100),
             'slow_positions_total' => count($slow),
+            'survival' => $this->survival($from, $to, $open),
         ]]);
+    }
+
+    /** Reference points reported for "share filled within N days". */
+    private const SURVIVAL_DAYS = [30, 60, 90, 120];
+    /** Department curves need enough positions to mean anything; otherwise the overall curve is used. */
+    private const MIN_DEPARTMENT_POSITIONS = 10;
+    /** A forecast at age t needs at least this many positions observed still open at t (and a later fill). */
+    private const MIN_AT_RISK_FOR_FORECAST = 5;
+
+    /**
+     * Kaplan–Meier analysis of positions opened in the period (cohort), followed until today:
+     *   event    = filled (the hire that reached headcount), at fill date - opening date
+     *   censored = still open / on hold (at today), or closed without filling (at its last update).
+     * Treating cancellations as censored assumes they would otherwise have filled like the rest;
+     * strictly they are a competing outcome, so they are counted and reported separately.
+     *
+     * @param list<array<string, mixed>> $open Currently open positions (for per-position forecasts)
+     * @return array<string, mixed>
+     */
+    private function survival(string $from, string $to, array $open): array
+    {
+        ['observations' => $observations, 'by_department' => $byDept, 'counts' => $counts, 'filled_days' => $filledDays]
+            = $this->survivalObservations($from, $to);
+        $km = KaplanMeier::estimate($observations);
+        $steps = $km['steps'];
+        $quantile = static fn (array $st, float $level, string $key = 'survival'): ?float
+            => ($v = KaplanMeier::timeTo($st, $level, $key)) === null ? null : round($v, 1);
+
+        $at = [];
+        foreach (self::SURVIVAL_DAYS as $day) {
+            $s = KaplanMeier::survivalAt($steps, $day);
+            $low = KaplanMeier::survivalAt($steps, $day, 'ci_low');
+            $high = KaplanMeier::survivalAt($steps, $day, 'ci_high');
+            $at[] = [
+                'day' => $day,
+                'still_open' => round($s, 3),
+                'filled' => round(1 - $s, 3),
+                // Bands on "filled" are the mirror image of the bands on "still open".
+                'filled_ci_low' => $high === null ? null : round(1 - $high, 3),
+                'filled_ci_high' => $low === null ? null : round(1 - $low, 3),
+                'at_risk' => self::atRisk($steps, $day, $km['n']),
+            ];
+        }
+
+        $departments = [];
+        foreach ($byDept as $id => $dept) {
+            $dk = KaplanMeier::estimate($dept['obs']);
+            $departments[] = [
+                'id' => $id,
+                'name' => $dept['name'],
+                'positions' => $dk['n'],
+                'filled' => $dk['events'],
+                'censored' => $dk['censored'],
+                'median_days' => $quantile($dk['steps'], 0.5),
+                'filled_by_60' => round(1 - KaplanMeier::survivalAt($dk['steps'], 60), 3),
+                'filled_by_90' => round(1 - KaplanMeier::survivalAt($dk['steps'], 90), 3),
+                'reliable' => $dk['n'] >= self::MIN_DEPARTMENT_POSITIONS,
+            ];
+        }
+        usort($departments, static fn (array $a, array $b): int => ($b['median_days'] ?? INF) <=> ($a['median_days'] ?? INF));
+
+        // Forecasts for currently open positions use all positions on record (not just this period's
+        // cohort): the department's curve when it rests on enough positions, otherwise the overall one.
+        $history = $this->survivalObservations(null, null);
+        $historyAll = KaplanMeier::estimate($history['observations']);
+        $historyDept = array_map(static fn (array $d): array => KaplanMeier::estimate($d['obs']), $history['by_department']);
+        $forecasts = [];
+        foreach ($open as $o) {
+            $curve = $historyDept[$o['department_id']] ?? null;
+            $basis = $curve !== null && $curve['n'] >= self::MIN_DEPARTMENT_POSITIONS ? 'department' : 'all';
+            $use = $basis === 'department' ? $curve : $historyAll;
+            $t = (float) $o['days_open'];
+            // No forecast past the observed data: too few positions were ever still open this long,
+            // or none filled after this age (a flat tail would otherwise read as "0% chance").
+            $laterFill = array_filter($use['steps'], static fn (array $st): bool => $st['t'] > $t && $st['events'] > 0) !== [];
+            $estimable = $laterFill && self::atRisk($use['steps'], $t, $use['n']) >= self::MIN_AT_RISK_FOR_FORECAST;
+            $p30 = $estimable ? KaplanMeier::conditionalProbability($use['steps'], $t, 30) : null;
+            $remaining = $estimable ? KaplanMeier::medianRemaining($use['steps'], $t) : null;
+            $forecasts[] = [
+                'id' => $o['id'], 'title' => $o['title'], 'department' => $o['department'], 'status' => $o['status'],
+                'days_open' => $o['days_open'], 'in_process' => $o['in_process'],
+                'fill_within_30_days' => $p30 === null ? null : round($p30, 3),
+                'median_days_remaining' => $remaining === null ? null : round($remaining, 1),
+                'basis' => $estimable ? $basis : 'insufficient_data',
+            ];
+        }
+        usort($forecasts, static fn (array $a, array $b): int => $b['days_open'] <=> $a['days_open']);
+
+        return [
+            'cohort' => 'Positions opened in the period, followed until today',
+            'positions' => $km['n'],
+            'filled' => $counts['filled'],
+            'censored_open' => $counts['open'],
+            'censored_closed_unfilled' => $counts['closed_unfilled'],
+            'median_days' => $quantile($steps, 0.5),
+            // The median's 95% CI: where the lower and upper bands cross 50%.
+            'median_ci_low' => $quantile($steps, 0.5, 'ci_low'),
+            'median_ci_high' => $quantile($steps, 0.5, 'ci_high'),
+            'days_to_75_filled' => $quantile($steps, 0.25),
+            'days_to_90_filled' => $quantile($steps, 0.10),
+            'filled_only_avg_days' => $filledDays === [] ? null : round(array_sum($filledDays) / count($filledDays), 1),
+            'filled_only_median_days' => $filledDays === [] ? null : self::stats($filledDays)['median'],
+            'at' => $at,
+            'curve' => array_map(static fn (array $s): array => [
+                't' => round($s['t'], 2),
+                'at_risk' => $s['at_risk'],
+                'events' => $s['events'],
+                'censored' => $s['censored'],
+                'still_open' => round($s['survival'], 4),
+                'ci_low' => $s['ci_low'] === null ? null : round($s['ci_low'], 4),
+                'ci_high' => $s['ci_high'] === null ? null : round($s['ci_high'], 4),
+            ], $steps),
+            'departments' => $departments,
+            'open_position_forecasts' => $forecasts,
+        ];
+    }
+
+    /**
+     * Survival observations [days, filled?] for non-draft positions opened in [from, to) (all when null).
+     *
+     * @return array{observations: list<array{0: float, 1: bool}>, by_department: array<int, array{name: string, obs: list<array{0: float, 1: bool}>}>, counts: array<string, int>, filled_days: list<float>}
+     */
+    private function survivalObservations(?string $from, ?string $to): array
+    {
+        $range = $from === null ? '' : ' AND p.created_at >= :from AND p.created_at < :to';
+        $rows = $this->rows(
+            'SELECT p.id, p.department_id, d.name AS department, p.status, p.created_at, p.updated_at, f.filled_at '
+            . 'FROM positions p JOIN departments d ON d.id = p.department_id '
+            // The outer query applies the department filter; a placeholder may appear only once.
+            . 'LEFT JOIN (' . $this->filledPositionsSql(false) . ') f ON f.position_id = p.id '
+            . "WHERE p.status <> 'draft'{$range}{$this->dept}",
+            $from === null ? [] : ['from' => $from, 'to' => $to],
+        );
+
+        $now = time();
+        $observations = [];
+        $byDept = [];
+        $counts = ['filled' => 0, 'open' => 0, 'closed_unfilled' => 0];
+        $filledDays = [];
+        foreach ($rows as $r) {
+            $opened = strtotime((string) $r['created_at'] . ' UTC');
+            if ($r['filled_at'] !== null && strtotime((string) $r['filled_at'] . ' UTC') <= $now) {
+                $days = (strtotime((string) $r['filled_at'] . ' UTC') - $opened) / 86400;
+                $observation = [max(0.0, $days), true];
+                $counts['filled']++;
+                $filledDays[] = $days;
+            } elseif (in_array($r['status'], ['open', 'on_hold'], true)) {
+                $observation = [max(0.0, ($now - $opened) / 86400), false];
+                $counts['open']++;
+            } else {
+                $closed = min($now, strtotime((string) $r['updated_at'] . ' UTC'));
+                $observation = [max(0.0, ($closed - $opened) / 86400), false];
+                $counts['closed_unfilled']++;
+            }
+            $observations[] = $observation;
+            $byDept[(int) $r['department_id']]['name'] = $r['department'];
+            $byDept[(int) $r['department_id']]['obs'][] = $observation;
+        }
+        return ['observations' => $observations, 'by_department' => $byDept, 'counts' => $counts, 'filled_days' => $filledDays];
+    }
+
+    /** @param list<array<string, mixed>> $steps Number still at risk just after day $t. */
+    private static function atRisk(array $steps, float $t, int $n): int
+    {
+        $remaining = $n;
+        foreach ($steps as $step) {
+            if ($step['t'] > $t) {
+                break;
+            }
+            $remaining = $step['at_risk'] - $step['events'] - $step['censored'];
+        }
+        return $remaining;
     }
 
     /** @return list<array<string, mixed>> Positions whose headcount was reached in the period. */

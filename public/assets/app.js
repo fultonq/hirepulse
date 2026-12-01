@@ -975,6 +975,165 @@
       host);
   }
 
+  /**
+   * Kaplan–Meier step chart: share of positions still open by days since opening, with the 95%
+   * confidence band as a 10% wash, tick marks where positions were censored (still open / closed
+   * unfilled), hairline references at 30/60/90 days and 50%, and a crosshair tooltip.
+   */
+  function survivalChart(curve, { height = 280, references = [30, 60, 90] } = {}) {
+    const lookup = (d) => {
+      let p = { still_open: 1, ci_low: 1, ci_high: 1, at_risk: null };
+      for (const pt of curve) { if (pt.t > d) break; p = pt; }
+      return p;
+    };
+    const atRiskAfter = (d) => {
+      let n = curve.length ? curve[0].at_risk : 0;
+      for (const pt of curve) { if (pt.t > d) break; n = pt.at_risk - pt.events - pt.censored; }
+      return n;
+    };
+    const lastT = curve.length ? curve[curve.length - 1].t : 0;
+    const xMax = Math.max(120, Math.ceil((lastT + 5) / 30) * 30);
+
+    const draw = (host, width) => {
+      const m = { t: 18, r: 16, b: 30, l: 46 };
+      const iw = width - m.l - m.r;
+      const ih = height - m.t - m.b;
+      const x = (d) => m.l + (d / xMax) * iw;
+      const y = (v) => m.t + (1 - v) * ih;
+      const svg = s('svg', { width, height, viewBox: `0 0 ${width} ${height}`, class: 'chart-svg', role: 'img', tabindex: 0,
+        'aria-label': 'Share of positions still open by days since opening (Kaplan–Meier estimate with 95% confidence band)' });
+
+      [0, 0.25, 0.5, 0.75, 1].forEach((v) => svg.append(
+        s('line', { x1: m.l, x2: width - m.r, y1: y(v), y2: y(v), class: v === 0 ? 'axis' : 'grid' }),
+        s('text', { x: m.l - 8, y: y(v), class: 'tick', 'text-anchor': 'end', 'dominant-baseline': 'middle' }, `${v * 100}%`)));
+      for (let d = 0; d <= xMax; d += 30) svg.append(s('text', { x: x(d), y: height - 10, class: 'tick', 'text-anchor': 'middle' }, `${d}`));
+      references.forEach((d) => {
+        if (d < xMax) svg.append(s('line', { x1: x(d), x2: x(d), y1: m.t, y2: m.t + ih, class: 'ref' }),
+          // Labels sit at the bottom of the plot, clear of the curve's early censoring ticks near 100%.
+          s('text', { x: x(d) + 4, y: m.t + ih - 6, class: 'tick' }, `${d} days`));
+      });
+
+      // Step paths: horizontal to the event time, then vertical drop.
+      const stepPath = (key) => {
+        let d = `M${x(0)},${y(1)}`;
+        curve.forEach((pt) => { if (pt[key] !== null) d += `H${x(pt.t).toFixed(1)}V${y(pt[key]).toFixed(1)}`; });
+        return d + `H${x(Math.min(xMax, lastT)).toFixed(1)}`;
+      };
+      // Confidence band polygon: upper step forward, lower step back.
+      const pts = [[0, 1, 1]];
+      curve.forEach((pt) => { if (pt.ci_low !== null && pt.ci_high !== null) pts.push([pt.t, pt.ci_low, pt.ci_high]); });
+      let upper = `M${x(0)},${y(1)}`;
+      let lower = '';
+      for (let i = 1; i < pts.length; i++) {
+        upper += `H${x(pts[i][0])}V${y(pts[i][2])}`;
+      }
+      upper += `H${x(lastT)}`;
+      for (let i = pts.length - 1; i >= 1; i--) {
+        lower += `${i === pts.length - 1 ? `V${y(pts[i][1])}` : ''}H${x(pts[i][0])}V${y(pts[i - 1][1])}`;
+      }
+      svg.append(s('path', { d: `${upper}${lower}H${x(0)}Z`, class: 'band s1' }));
+      svg.append(s('path', { d: stepPath('still_open'), class: 'line step s1' }));
+      curve.filter((pt) => pt.censored > 0).forEach((pt) => svg.append(
+        s('line', { x1: x(pt.t), x2: x(pt.t), y1: y(pt.still_open) - 5, y2: y(pt.still_open) + 5, class: 'censor s1' })));
+
+      const cross = s('line', { y1: m.t, y2: m.t + ih, class: 'crosshair', visibility: 'hidden' });
+      const mark = s('circle', { r: 4, class: 'dot s1', visibility: 'hidden' });
+      const overlay = s('rect', { x: m.l, y: m.t, width: iw, height: ih, class: 'hit' });
+      svg.append(cross, mark, overlay);
+      const tip = h('div', { class: 'chart-tip', hidden: true });
+      let active = null;
+      const show = (day) => {
+        active = Math.max(0, Math.min(xMax, Math.round(day)));
+        const p = lookup(active);
+        cross.setAttribute('x1', x(active)); cross.setAttribute('x2', x(active)); cross.setAttribute('visibility', 'visible');
+        mark.setAttribute('cx', x(active)); mark.setAttribute('cy', y(p.still_open)); mark.setAttribute('visibility', 'visible');
+        const band = p.ci_low !== null && p.ci_high !== null && p.ci_low !== p.ci_high
+          ? `95% CI ${Math.round(p.ci_low * 100)}–${Math.round(p.ci_high * 100)}%` : null;
+        showTip(tip, host, x(active), y(p.still_open) - 8, `Day ${active}`, [
+          { value: `${(p.still_open * 100).toFixed(1)}% still open`, name: band },
+          { value: `${((1 - p.still_open) * 100).toFixed(1)}% filled`, name: `${atRiskAfter(active)} still being followed` },
+        ]);
+      };
+      const hide = () => { active = null; tip.hidden = true; cross.setAttribute('visibility', 'hidden'); mark.setAttribute('visibility', 'hidden'); };
+      overlay.addEventListener('pointermove', (e) => show(((e.clientX - svg.getBoundingClientRect().left - m.l) / iw) * xMax));
+      overlay.addEventListener('pointerleave', hide);
+      svg.addEventListener('focus', () => show(active ?? 90));
+      svg.addEventListener('blur', hide);
+      svg.addEventListener('keydown', (e) => {
+        if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') { e.preventDefault(); show((active ?? 90) + (e.key === 'ArrowLeft' ? -5 : 5)); }
+        else if (e.key === 'Escape') hide();
+      });
+      put(host, svg, tip);
+    };
+    return h('div', null,
+      h('ul', { class: 'legend', 'aria-label': 'Legend' },
+        h('li', null, h('span', { class: 'key-line s1', 'aria-hidden': 'true' }), 'Estimated share still open'),
+        h('li', null, h('span', { class: 'key-band s1', 'aria-hidden': 'true' }), '95% confidence band'),
+        h('li', null, h('span', { class: 'key-tick s1', 'aria-hidden': 'true' }), 'Still open or closed unfilled (censored)')),
+      responsive(draw, height));
+  }
+
+  const probability = (p) => (p === null || p === undefined ? '—' : p < 0.005 ? 'under 1%' : p > 0.995 ? 'over 99%' : `${Math.round(p * 100)}%`);
+
+  function survivalSection(sv, periodLabel) {
+    const at = Object.fromEntries(sv.at.map((a) => [a.day, a]));
+    const tile = (label, value, note, hero = false) => h('div', { class: `card stat${hero ? ' hero' : ''}` },
+      h('div', { class: 'label' }, label), h('div', { class: 'value' }, value),
+      note ? h('div', { class: 'delta flat' }, h('span', { class: 'muted' }, note)) : null);
+    const ci = (lo, hi, f = fmt.one) => (lo === null && hi === null ? 'confidence range not available'
+      : `95% CI ${lo === null ? '—' : f(lo)}–${hi === null ? 'not reached' : f(hi)}`);
+    const pctCi = (a) => (a ? `95% CI ${Math.round(a.filled_ci_low * 100)}–${Math.round(a.filled_ci_high * 100)}%` : null);
+    const diff = sv.median_days !== null && sv.filled_only_median_days !== null ? sv.median_days - sv.filled_only_median_days : null;
+
+    if (!sv.positions) {
+      return section('Time to fill including open positions', null, h('p', { class: 'muted' }, 'No positions were opened in this period.'));
+    }
+    return section('Time to fill including open positions',
+      `Kaplan–Meier estimate for the ${fmt.int(sv.positions)} positions opened in ${periodLabel.toLowerCase()}, followed until today. ` +
+      `Positions still open (${fmt.int(sv.censored_open)}) or closed without filling (${fmt.int(sv.censored_closed_unfilled)}) count for as long as they were observed instead of being left out, ` +
+      'so the estimate is not biased towards positions that filled quickly.',
+      h('div', { class: 'grid stats kpis' },
+        tile('Median time to fill', sv.median_days === null ? 'Not reached' : fmt.days(sv.median_days),
+          sv.median_days === null ? 'fewer than half have filled so far' : ci(sv.median_ci_low, sv.median_ci_high)),
+        tile('Median if open positions are ignored', fmt.days(sv.filled_only_median_days),
+          diff === null ? 'filled positions only' : `filled positions only · ${diff >= 0 ? 'understates' : 'overstates'} by ${Math.abs(diff).toFixed(1)} days`),
+        tile('Filled within 60 days', probability(at[60] && at[60].filled), pctCi(at[60])),
+        tile('Filled within 90 days', probability(at[90] && at[90].filled), pctCi(at[90])),
+        tile('Days until 75% / 90% are filled', `${sv.days_to_75_filled === null ? '—' : Math.round(sv.days_to_75_filled)} / ${sv.days_to_90_filled === null ? '—' : Math.round(sv.days_to_90_filled)}`,
+          'not reached is shown as —')),
+      h('div', { class: 'grid two-col' },
+        chartCard('Share of positions still open', 'Horizontal axis: days since the position was opened',
+          survivalChart(sv.curve),
+          dataTable('Kaplan–Meier estimate', [
+            { label: 'Day', num: true, render: (p) => fmt.one(p.t) },
+            { label: 'At risk', num: true, render: (p) => fmt.int(p.at_risk) },
+            { label: 'Filled', num: true, render: (p) => fmt.int(p.events) },
+            { label: 'Censored', num: true, render: (p) => fmt.int(p.censored) },
+            { label: 'Still open', num: true, render: (p) => `${(p.still_open * 100).toFixed(1)}%` },
+            { label: '95% CI', num: true, render: (p) => (p.ci_low === null ? '—' : `${(p.ci_low * 100).toFixed(1)}–${p.ci_high === null ? '—' : (p.ci_high * 100).toFixed(1)}%`) },
+          ], sv.curve)),
+        chartCard('By department', 'Kaplan–Meier median and share filled by day 60 and 90',
+          h('div', { class: 'table-wrap compact' }, h('table', null, h('caption', { class: 'sr-only' }, 'Kaplan–Meier by department'),
+            h('thead', null, h('tr', null, ['Department', 'Positions', 'Median', 'By day 60', 'By day 90'].map((x, i) => h('th', { scope: 'col', class: i ? 'num' : null }, x)))),
+            h('tbody', null, sv.departments.map((x) => h('tr', null,
+              h('td', null, x.name, x.reliable ? null : h('div', { class: 'muted small' }, 'few positions: low confidence')),
+              h('td', { class: 'num' }, `${fmt.int(x.positions)}`, h('div', { class: 'muted small' }, `${fmt.int(x.censored)} open/closed`)),
+              h('td', { class: 'num' }, x.median_days === null ? 'not reached' : fmt.days(x.median_days)),
+              h('td', { class: 'num' }, probability(x.filled_by_60)),
+              h('td', { class: 'num' }, probability(x.filled_by_90))))))))),
+      h('h3', { class: 'table-title' }, 'Open positions: chance of filling in the next 30 days'),
+      h('p', { class: 'muted small' }, 'Based on how long similar positions took to fill across all years on record: the department\'s history when it has at least 10 positions, otherwise all departments. No estimate is given when too few positions were ever open this long.'),
+      table([
+        { label: 'Position', render: (f) => [h('strong', null, f.title), h('div', { class: 'muted small' }, f.department)] },
+        { label: 'Status', render: (f) => badge(f.status) },
+        { label: 'Open for', class: 'num', render: (f) => fmt.days(f.days_open) },
+        { label: 'In process', class: 'num', render: (f) => fmt.int(f.in_process) },
+        { label: 'Fills within 30 days', class: 'num', render: (f) => (f.basis === 'insufficient_data' ? h('span', { class: 'muted' }, 'not enough data') : h('strong', null, probability(f.fill_within_30_days))) },
+        { label: 'Likely days remaining', class: 'num', render: (f) => (f.median_days_remaining === null ? '—' : fmt.days(f.median_days_remaining)) },
+        { label: 'Based on', render: (f) => ({ department: 'Department history', all: 'All departments', insufficient_data: '—' })[f.basis] },
+      ], sv.open_position_forecasts, 'No positions are open right now.'));
+  }
+
   function flag(text) {
     return h('span', { class: 'badge pending' }, h('span', { 'aria-hidden': 'true' }, '⚠ '), text);
   }
@@ -1032,6 +1191,8 @@
         tile('Average time to fill', fmt.days(s.avg_days_to_fill), `median ${fmt.days(s.median_days_to_fill)}`),
         tile('Biggest bottleneck', s.bottleneck.slowest_stage_label || '—',
           s.bottleneck.slowest_owner_label ? `${s.bottleneck.slowest_owner_label} · ${fmt.days(s.bottleneck.slowest_days)} on average` : null, false, true)),
+
+      survivalSection(d.survival, d.period.label),
 
       section('Where the time goes', `Average wait in each step for the ${fmt.int(s.hires_analysed)} hires in ${d.period.label.toLowerCase()}, attributed to the owner of the next action. Posting is measured per position opened in the period.`,
         h('div', { class: 'grid two-col' },

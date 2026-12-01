@@ -143,4 +143,69 @@ final class TimeToFillTest extends IntegrationTestCase
         $this->assertFalse(str_contains($body, '@example.test'), 'No candidate PII');
         $this->assertSame(401, $this->call('GET', '/api/reports/time-to-fill', null, [], true, new \App\Core\ArraySession())->status);
     }
+
+    public function testKaplanMeierCountsOpenPositionsAsCensored(): void
+    {
+        $this->fixture();
+        $this->loginAs('viewer');
+
+        // 2024 cohort: fills at 19, 30 and 94 days, nothing censored: S = 2/3, 1/3, 0 -> median 30.
+        $y2024 = $this->body($this->call('GET', '/api/reports/time-to-fill?period=year:2024'))['data']['survival'];
+        $this->assertSame(3, $y2024['positions']);
+        $this->assertSame(0, $y2024['censored_open']);
+        $this->assertSame(30, $y2024['median_days']);
+
+        // All time adds the role open for 100 days, censored (not dropped):
+        // day 19: 4 at risk -> S = .75; day 30: 3 at risk -> S = .5; day 94: 2 at risk -> S = .25.
+        $all = $this->body($this->call('GET', '/api/reports/time-to-fill?period=all'))['data']['survival'];
+        $this->assertSame(4, $all['positions']);
+        $this->assertSame(3, $all['filled']);
+        $this->assertSame(1, $all['censored_open']);
+        $this->assertSame(30, $all['median_days']);
+        $at = array_column($all['at'], null, 'day');
+        $this->assertSame(0.5, $at[30]['filled']);
+        $this->assertSame(0.5, $at[90]['filled']);
+        $this->assertSame(0.75, $at[120]['filled']);
+        $this->assertSame(2, $at[90]['at_risk'], 'After day 90: the 94-day fill and the open role remain at risk');
+        // The naive figures ignore the open role entirely: median of 19, 30, 94 and their mean.
+        $this->assertSame(30, $all['filled_only_median_days']);
+        $this->assertSame(47.7, $all['filled_only_avg_days']);
+        $this->assertCount(4, $all['curve'], 'One curve point per distinct time: 19, 30, 94 and the censoring at ~100');
+        $this->assertSame(1, end($all['curve'])['censored'], 'The last curve point is the censored open role');
+    }
+
+    public function testNoForecastBeyondObservedData(): void
+    {
+        $this->fixture();
+        $this->loginAs('viewer');
+        $forecasts = $this->body($this->call('GET', '/api/reports/time-to-fill?period=all'))['data']['survival']['open_position_forecasts'];
+        $this->assertCount(1, $forecasts);
+        // Open 100 days, but no position on record ever filled after day 94: no estimate, not "0%".
+        $this->assertSame('Old open role', $forecasts[0]['title']);
+        $this->assertNull($forecasts[0]['fill_within_30_days']);
+        $this->assertNull($forecasts[0]['median_days_remaining']);
+        $this->assertSame('insufficient_data', $forecasts[0]['basis']);
+    }
+
+    public function testCancelledPositionsAreCensoredAtClosing(): void
+    {
+        $this->fixture();
+        $eng = (int) Database::connection()->query("SELECT id FROM departments WHERE name = 'Engineering'")->fetchColumn();
+        // Cancelled after 40 days, never filled.
+        Database::connection()->exec(
+            "INSERT INTO positions (department_id, title, status, headcount, created_at, updated_at) "
+            . "VALUES ({$eng}, 'Cancelled role', 'closed', 1, '2024-05-01 12:00:00', '2024-06-10 12:00:00')"
+        );
+        $this->loginAs('viewer');
+        $sv = $this->body($this->call('GET', '/api/reports/time-to-fill?period=year:2024'))['data']['survival'];
+        $this->assertSame(4, $sv['positions']);
+        $this->assertSame(1, $sv['censored_closed_unfilled']);
+        $this->assertSame(0, $sv['censored_open']);
+        // Fills at 19 and 30 (S = .75, .5), censoring at 40, last fill at 94 with 1 at risk (S = 0).
+        $at = array_column($sv['at'], null, 'day');
+        $this->assertSame(0.5, $at[60]['filled']);
+        $this->assertSame(1, $at[120]['filled']);
+        $censoredPoint = array_values(array_filter($sv['curve'], static fn (array $p): bool => $p['censored'] > 0));
+        $this->assertSame(40, $censoredPoint[0]['t']);
+    }
 }

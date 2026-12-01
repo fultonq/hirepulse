@@ -92,6 +92,22 @@ time goes*:
 | Interview → offer (decision & offer approval) | HR manager / hiring manager |
 | Offer → hired (offer paperwork, acceptance, onboarding record) | HR (recruiters) |
 
+**Time to fill including open positions (Kaplan–Meier).** Averages over *filled* positions ignore the
+ones still open, which biases them towards quick fills. The page therefore also shows a Kaplan–Meier
+survival estimate (`App\Services\KaplanMeier`, pure PHP, verified against the published Gehan 6-MP
+estimates and R's log-log confidence limits). It covers positions opened in the period, followed until today:
+
+- *event* = filled, at the hire that reached headcount; *censored* = still open (at today) or closed
+  without filling (at its last update). Treating cancellations as censored assumes they would otherwise
+  have behaved like the rest; they are counted separately so this can be judged.
+- Reported: median time to fill with a 95% confidence interval (Greenwood variance, log-log bands), share
+  filled by 30/60/90/120 days, days until 75% / 90% are filled, the median you would get by ignoring
+  open positions (for comparison), the survival curve, and per-department medians (flagged under 10 positions).
+- **Open-position forecasts:** each open position's chance of filling in the next 30 days and its likely
+  remaining days, computed from all positions on record: the department's curve when it rests on at least 10
+  positions, otherwise all departments. No forecast is given where fewer than 5 positions were ever
+  observed open that long, or none filled later, so an empty tail is never reported as "0%".
+
 This attribution is a model of a typical process: edit `TimeToFillController::STAGES` to match yours.
 Thresholds can be changed per request (`long_days`, `type_days`, `stall_days` on
 `GET /api/reports/time-to-fill`).

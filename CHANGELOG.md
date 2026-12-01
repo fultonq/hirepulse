@@ -17,6 +17,11 @@
   - time-to-hire split into step waits attributed to HR, HR manager and HRMIS (overall and per department);
   - candidates stalled in a stage.
   Thresholds are configurable per request.
+- **Kaplan–Meier time to fill** (pure PHP `App\Services\KaplanMeier`, Greenwood variance, log-log 95% CIs).
+  It counts still-open and cancelled positions as censored instead of dropping them. Adds the median time to
+  fill with its confidence interval, the share filled by 30/60/90/120 days, a survival curve, per-department
+  medians, and each open position's chance of filling in the next 30 days. Verified against the published
+  Gehan 6-MP estimates.
 - Migration `002_analytics_indexes`.
 
 ### Changed
