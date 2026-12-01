@@ -3,6 +3,7 @@
 declare(strict_types=1);
 
 use App\Controllers\AdminController;
+use App\Controllers\AnalyticsController;
 use App\Controllers\AuditController;
 use App\Controllers\CandidateController;
 use App\Controllers\DepartmentController;
@@ -61,4 +62,5 @@ return static function (Router $r): void {
 
     $r->get('/api/audit', [AuditController::class, 'index'], ['permission' => 'audit.read']);
     $r->get('/api/reports/pipeline', [ReportController::class, 'pipeline'], ['permission' => 'reports.read']);
+    $r->get('/api/reports/analytics', [AnalyticsController::class, 'analytics'], ['permission' => 'reports.read']);
 };

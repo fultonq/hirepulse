@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace App\Core;
 
 use PDO;
+use PDOException;
 use RuntimeException;
 use Throwable;
 
@@ -17,10 +18,15 @@ use Throwable;
  * - MySQL DDL commits implicitly, so a transaction cannot make a migration atomic:
  *   migrations are written to be idempotent (IF NOT EXISTS) and re-runnable instead,
  *   and are executed one statement at a time so failures name the exact statement.
+ *   "Duplicate column/key name" errors are treated as already applied, which makes
+ *   ALTER TABLE ... ADD COLUMN / ADD INDEX statements re-runnable too.
  */
 final class Migrator
 {
     private const LOCK_NAME = 'hirepulse_schema_migrations';
+
+    /** MySQL errors meaning a statement's effect already exists: 1060 duplicate column, 1061 duplicate key name. */
+    private const ALREADY_APPLIED_ERRORS = [1060, 1061];
 
     public function __construct(private readonly PDO $db, private readonly string $directory)
     {
@@ -72,6 +78,16 @@ final class Migrator
                 foreach (self::splitStatements($sql) as $index => $statement) {
                     try {
                         $this->db->exec($statement);
+                    } catch (PDOException $e) {
+                        // Re-running a partially applied migration: the object already exists.
+                        if (in_array((int) ($e->errorInfo[1] ?? 0), self::ALREADY_APPLIED_ERRORS, true)) {
+                            continue;
+                        }
+                        throw new RuntimeException(
+                            "Migration {$version} failed at statement #" . ($index + 1) . ': ' . $e->getMessage(),
+                            0,
+                            $e,
+                        );
                     } catch (Throwable $e) {
                         throw new RuntimeException(
                             "Migration {$version} failed at statement #" . ($index + 1) . ': ' . $e->getMessage(),

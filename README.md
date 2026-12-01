@@ -44,10 +44,41 @@ Requires PHP 8.3+ with `pdo_mysql` and `mbstring`, and a MySQL 8.4 database.
 export APP_ENV=development SESSION_SECURE_COOKIE=false \
        DB_HOST=127.0.0.1 DB_NAME=hirepulse DB_USER=hirepulse DB_PASS=...
 php scripts/migrate.php
-php scripts/seed-dev.php          # optional fictitious demo data (refuses to run in production)
+php scripts/seed-dev.php          # optional demo data: 3 years + year to date (refuses to run in production)
 php scripts/create-admin.php --username=dev --email=dev@example.test
 php -S 127.0.0.1:8000 -t public public/index.php
 ```
+
+## Demo data and analytics
+
+`scripts/seed-dev.php` generates fictitious hiring history for development and demos (it refuses to run
+unless `APP_ENV` is `development` or `testing`, and never creates user accounts):
+
+```sh
+php scripts/seed-dev.php --reset            # 3 full years + this year to date, 6 departments
+php scripts/seed-dev.php --reset --years=5  # longer history; --seed=N for a different dataset
+# Against the Docker stack:
+docker compose -f docker-compose.prod.yml exec -e APP_ENV=development app php scripts/seed-dev.php --reset
+```
+
+The simulation follows the pipeline rules and models a growing company: more requisitions and
+applicants each year, faster hiring and better offer acceptance over time, seasonal peaks,
+department-specific pace, hard-to-fill roles, cancelled requisitions and source quality differences.
+
+The **Analytics** dashboard (the home page for anyone with `reports.read`) shows, for the selected
+period and department:
+
+- **KPIs** with change against the comparison period: hires, applications, average time to hire,
+  offer acceptance, average time to fill, hires per 100 applications, positions filled, and open positions.
+- **Year over year:** cumulative hires and monthly applications, one line per year, plus an annual comparison table.
+- **Quarterly trends** in hires and time to hire; **department** and **source** breakdowns; the **stage funnel**;
+  and every **position** open during the period with fill progress and time to fill.
+
+Definitions: a hire is dated by its move to *hired*; time to hire runs from application to hire; offer
+acceptance is hires ÷ (hires + offers that ended rejected or withdrawn); a position is filled when the
+hire that reaches its headcount happens; time to fill runs from the position's creation to that hire.
+Partial periods are labelled: year-over-year lines stop at the last complete month and the current
+quarter is drawn faded.
 
 ## Tests and release gates
 
@@ -128,7 +159,8 @@ All endpoints are JSON under `/api`. Unsafe methods require the `X-CSRF-Token` h
 | `POST /api/candidates/{id}/stage`, `GET /api/candidates/{id}/events` | Pipeline transitions and history. |
 | `GET/POST /api/users`, `GET/PATCH /api/users/{id}`, `POST /api/users/{id}/password` | Administration. |
 | `GET/POST /api/role-requests`, `POST /api/role-requests/{id}/{approve,reject}` | Four-eyes role changes. |
-| `GET /api/audit`, `GET /api/reports/pipeline`, `GET /api/meta` | Audit trail, metrics, reference data. |
+| `GET /api/reports/analytics?period=ytd\|last12\|all\|year:YYYY&department_id=N` | KPIs vs the comparison period, monthly/yearly trends, funnel, and breakdowns by department, position and source (aggregates only, no PII). |
+| `GET /api/audit`, `GET /api/reports/pipeline`, `GET /api/meta` | Audit trail, current pipeline snapshot, reference data. |
 
 ## Project layout
 

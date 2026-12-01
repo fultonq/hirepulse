@@ -370,7 +370,7 @@
   // ---------------------------------------------------------------- Shell & routing
 
   const routes = {
-    dashboard: { title: 'Dashboard', perm: 'reports.read', render: viewDashboard },
+    dashboard: { title: 'Analytics', perm: 'reports.read', render: viewDashboard },
     positions: { title: 'Positions', perm: 'positions.read', render: viewPositions },
     candidates: { title: 'Candidates', perm: 'candidates.read', render: viewCandidates },
     departments: { title: 'Departments', perm: 'departments.read', render: viewDepartments },
@@ -429,34 +429,493 @@
 
   // ---------------------------------------------------------------- Views
 
+  // ---------------------------------------------------------------- Charts
+  // Inline SVG built with createElementNS (CSP-safe, no innerHTML). Colours come from CSS
+  // classes (.s1-.s4 -> --series-N), validated for CVD separation in light and dark mode.
+
+  const SVGNS = 'http://www.w3.org/2000/svg';
+
+  function s(tag, attrs, ...children) {
+    const el = document.createElementNS(SVGNS, tag);
+    for (const [key, value] of Object.entries(attrs || {})) {
+      if (value !== null && value !== undefined && value !== false) el.setAttribute(key, String(value));
+    }
+    for (const child of children.flat(Infinity)) {
+      if (child !== null && child !== undefined && child !== false) {
+        el.append(child instanceof Node ? child : document.createTextNode(String(child)));
+      }
+    }
+    return el;
+  }
+
+  const fmt = {
+    int: (v) => (v === null || v === undefined ? '—' : Math.round(v).toLocaleString()),
+    days: (v) => (v === null || v === undefined ? '—' : `${Number(v).toFixed(1)} days`),
+    pct: (v) => (v === null || v === undefined ? '—' : `${(v * 100).toFixed(1)}%`),
+    one: (v) => (v === null || v === undefined ? '—' : Number(v).toFixed(1)),
+  };
+  const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+  function niceTicks(max, integer) {
+    if (!(max > 0)) return [0, 1];
+    const raw = max / 4;
+    const mag = 10 ** Math.floor(Math.log10(raw));
+    let step = [1, 2, 2.5, 5, 10].map((m) => m * mag).find((st) => st >= raw);
+    if (integer) step = Math.max(1, Math.ceil(step));
+    const ticks = [];
+    for (let v = 0; v < max + step; v += step) ticks.push(Math.round(v * 1000) / 1000);
+    return ticks;
+  }
+
+  const tickLabel = (v) => (v >= 10000 ? `${Math.round(v / 1000)}K` : v.toLocaleString());
+
+  /** Re-render at the container's real pixel width (crisp text), and again on resize. */
+  function responsive(draw, height) {
+    const host = h('div', { class: 'chart' });
+    host.style.height = `${height}px`;
+    let lastWidth = 0;
+    new ResizeObserver((entries) => {
+      const width = Math.floor(entries[0].contentRect.width);
+      if (width > 0 && Math.abs(width - lastWidth) > 4) {
+        lastWidth = width;
+        draw(host, width);
+      }
+    }).observe(host);
+    return host;
+  }
+
+  function legend(series, shape) {
+    if (series.length < 2) return null;
+    return h('ul', { class: 'legend', 'aria-label': 'Legend' },
+      series.map((se) => h('li', null, h('span', { class: `key-${shape} s${se.slot}`, 'aria-hidden': 'true' }), se.name)));
+  }
+
+  /** Shared tooltip: values lead (strong), series names follow; line keys, never boxes. */
+  function showTip(tip, host, px, py, title, rows) {
+    put(tip, h('div', { class: 'tip-title' }, title),
+      rows.map((r) => h('div', { class: 'tip-row' },
+        r.slot ? h('span', { class: `key-line s${r.slot}`, 'aria-hidden': 'true' }) : null,
+        h('strong', null, r.value), r.name ? h('span', { class: 'muted' }, r.name) : null)));
+    tip.hidden = false;
+    const half = tip.offsetWidth / 2;
+    tip.style.left = `${Math.max(half, Math.min(host.clientWidth - half, px))}px`;
+    tip.style.top = `${Math.max(tip.offsetHeight + 6, py)}px`;
+  }
+
+  /**
+   * Multi-series line chart. opts: {series:[{name, slot, values}], xLabels, xTitles, format,
+   * integer, height, endLabels, ariaLabel}
+   */
+  function lineChart(opts) {
+    const height = opts.height || 240;
+    const draw = (host, width) => {
+      const n = opts.xLabels.length;
+      const m = { t: 14, r: opts.endLabels ? 56 : 18, b: 26, l: 46 };
+      const iw = width - m.l - m.r;
+      const ih = height - m.t - m.b;
+      const values = opts.series.flatMap((se) => se.values).filter((v) => v !== null && v !== undefined);
+      const ticks = niceTicks(Math.max(...values, 0), opts.integer);
+      const top = ticks[ticks.length - 1] || 1;
+      const x = (i) => m.l + (n <= 1 ? iw / 2 : (i * iw) / (n - 1));
+      const y = (v) => m.t + ih - (v / top) * ih;
+
+      const svg = s('svg', { width, height, viewBox: `0 0 ${width} ${height}`, class: 'chart-svg', role: 'img', 'aria-label': opts.ariaLabel, tabindex: 0 });
+      ticks.forEach((t) => svg.append(
+        s('line', { x1: m.l, x2: width - m.r, y1: y(t), y2: y(t), class: t === 0 ? 'axis' : 'grid' }),
+        s('text', { x: m.l - 8, y: y(t), class: 'tick', 'text-anchor': 'end', 'dominant-baseline': 'middle' }, tickLabel(t)),
+      ));
+      const every = Math.max(1, Math.ceil(n / Math.floor(iw / 44)));
+      opts.xLabels.forEach((label, i) => {
+        if (i % every === 0 || i === n - 1) svg.append(s('text', { x: x(i), y: height - 6, class: 'tick', 'text-anchor': 'middle' }, label));
+      });
+
+      const ends = [];
+      opts.series.forEach((se) => {
+        let d = '';
+        let pen = false;
+        let last = null;
+        se.values.forEach((v, i) => {
+          if (v === null || v === undefined) { pen = false; return; }
+          d += `${pen ? 'L' : 'M'}${x(i).toFixed(1)},${y(v).toFixed(1)}`;
+          pen = true;
+          last = i;
+        });
+        svg.append(s('path', { d, class: `line s${se.slot}` }));
+        if (last !== null) {
+          svg.append(s('circle', { cx: x(last), cy: y(se.values[last]), r: 4, class: `dot s${se.slot}` }));
+          ends.push({ se, x: x(last), y: y(se.values[last]) });
+        }
+      });
+
+      // Direct end labels only where they don't collide; otherwise the legend carries identity.
+      if (opts.endLabels && ends.length) {
+        const ys = ends.map((e) => e.y).sort((a, b) => a - b);
+        const clear = ys.every((v, i) => i === 0 || v - ys[i - 1] >= 13);
+        if (clear) ends.forEach((e) => svg.append(s('text', { x: e.x + 8, y: e.y, class: 'end-label', 'dominant-baseline': 'middle' }, e.se.name)));
+      }
+
+      const cross = s('line', { y1: m.t, y2: m.t + ih, class: 'crosshair', visibility: 'hidden' });
+      const marks = opts.series.map((se) => s('circle', { r: 4, class: `dot s${se.slot}`, visibility: 'hidden' }));
+      const overlay = s('rect', { x: m.l, y: m.t, width: iw, height: ih, class: 'hit' });
+      svg.append(cross, ...marks, overlay);
+      const tip = h('div', { class: 'chart-tip', hidden: true });
+      let active = null;
+
+      const show = (i) => {
+        active = i;
+        cross.setAttribute('x1', x(i));
+        cross.setAttribute('x2', x(i));
+        cross.setAttribute('visibility', 'visible');
+        const rows = [];
+        opts.series.forEach((se, k) => {
+          const v = se.values[i];
+          if (v === null || v === undefined) { marks[k].setAttribute('visibility', 'hidden'); return; }
+          marks[k].setAttribute('cx', x(i));
+          marks[k].setAttribute('cy', y(v));
+          marks[k].setAttribute('visibility', 'visible');
+          rows.push({ slot: opts.series.length > 1 ? se.slot : null, value: opts.format(v), name: opts.series.length > 1 ? se.name : null, raw: v });
+        });
+        rows.sort((a, b) => b.raw - a.raw);
+        const topY = rows.length ? y(Math.max(...rows.map((r) => r.raw))) : m.t + ih / 2;
+        showTip(tip, host, x(i), topY - 8, (opts.xTitles || opts.xLabels)[i], rows.length ? rows : [{ value: 'No data' }]);
+      };
+      const hide = () => {
+        active = null;
+        tip.hidden = true;
+        cross.setAttribute('visibility', 'hidden');
+        marks.forEach((mk) => mk.setAttribute('visibility', 'hidden'));
+      };
+      overlay.addEventListener('pointermove', (e) => {
+        const px = e.clientX - svg.getBoundingClientRect().left;
+        show(Math.max(0, Math.min(n - 1, Math.round(((px - m.l) / iw) * (n - 1)))));
+      });
+      overlay.addEventListener('pointerleave', hide);
+      svg.addEventListener('focus', () => show(active ?? n - 1));
+      svg.addEventListener('blur', hide);
+      svg.addEventListener('keydown', (e) => {
+        if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+          e.preventDefault();
+          show(Math.max(0, Math.min(n - 1, (active ?? n - 1) + (e.key === 'ArrowLeft' ? -1 : 1))));
+        } else if (e.key === 'Escape') hide();
+      });
+      put(host, svg, tip);
+    };
+    return h('div', null, legend(opts.series, 'line'), responsive(draw, height));
+  }
+
+  /** Single-series column chart. opts: {values, xLabels, xTitles, format, integer, height, slot, ariaLabel, labelMax} */
+  function columnChart(opts) {
+    const height = opts.height || 220;
+    const draw = (host, width) => {
+      const n = opts.values.length;
+      const m = { t: 18, r: 12, b: 26, l: 46 };
+      const iw = width - m.l - m.r;
+      const ih = height - m.t - m.b;
+      const ticks = niceTicks(Math.max(...opts.values, 0), opts.integer);
+      const top = ticks[ticks.length - 1] || 1;
+      const band = iw / n;
+      const bw = Math.max(2, Math.min(24, band - 2));
+      const y = (v) => m.t + ih - (v / top) * ih;
+
+      const svg = s('svg', { width, height, viewBox: `0 0 ${width} ${height}`, class: 'chart-svg', role: 'img', 'aria-label': opts.ariaLabel, tabindex: 0 });
+      ticks.forEach((t) => svg.append(
+        s('line', { x1: m.l, x2: width - m.r, y1: y(t), y2: y(t), class: t === 0 ? 'axis' : 'grid' }),
+        s('text', { x: m.l - 8, y: y(t), class: 'tick', 'text-anchor': 'end', 'dominant-baseline': 'middle' }, tickLabel(t)),
+      ));
+      const tip = h('div', { class: 'chart-tip', hidden: true });
+      const bars = [];
+      const every = Math.max(1, Math.ceil(n / Math.floor(iw / 48)));
+      let active = null;
+      const show = (i) => {
+        active = i;
+        bars.forEach((b, k) => b.classList.toggle('active', k === i));
+        showTip(tip, host, m.l + band * i + band / 2, y(opts.values[i]) - 8, (opts.xTitles || opts.xLabels)[i], [{ value: opts.format(opts.values[i]) }]);
+      };
+      const hide = () => { active = null; tip.hidden = true; bars.forEach((b) => b.classList.remove('active')); };
+
+      opts.values.forEach((v, i) => {
+        const cx = m.l + band * i + band / 2;
+        const bh = Math.max(0, m.t + ih - y(v));
+        const r = Math.min(4, bh, bw / 2);
+        const x0 = cx - bw / 2;
+        const y0 = m.t + ih - bh;
+        // 4px rounded data end, square at the baseline.
+        const d = bh <= 0 ? '' : `M${x0},${m.t + ih}V${y0 + r}Q${x0},${y0} ${x0 + r},${y0}H${x0 + bw - r}Q${x0 + bw},${y0} ${x0 + bw},${y0 + r}V${m.t + ih}Z`;
+        const partial = opts.partialLast && i === n - 1;
+        const bar = s('path', { d, class: `bar s${opts.slot || 1}${partial ? ' partial' : ''}` });
+        bars.push(bar);
+        const hit = s('rect', { x: m.l + band * i, y: m.t, width: band, height: ih, class: 'hit' });
+        hit.addEventListener('pointerenter', () => show(i));
+        hit.addEventListener('pointerleave', hide);
+        svg.append(bar, hit);
+        if (i % every === 0 || i === n - 1) svg.append(s('text', { x: cx, y: height - 6, class: 'tick', 'text-anchor': 'middle' }, opts.xLabels[i]));
+      });
+      // Label only the latest and the peak value, never every bar.
+      const peak = opts.values.indexOf(Math.max(...opts.values));
+      [...new Set([peak, n - 1])].forEach((i) => {
+        if (opts.values[i] > 0) svg.append(s('text', { x: m.l + band * i + band / 2, y: y(opts.values[i]) - 5, class: 'value-label', 'text-anchor': 'middle' }, opts.format(opts.values[i])));
+      });
+      svg.addEventListener('focus', () => show(active ?? n - 1));
+      svg.addEventListener('blur', hide);
+      svg.addEventListener('keydown', (e) => {
+        if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+          e.preventDefault();
+          show(Math.max(0, Math.min(n - 1, (active ?? n - 1) + (e.key === 'ArrowLeft' ? -1 : 1))));
+        } else if (e.key === 'Escape') hide();
+      });
+      put(host, svg, tip);
+    };
+    return responsive(draw, height);
+  }
+
+  /** Ranked horizontal bars (one hue) with the figure printed beside each bar. */
+  function barList(rows, { format = fmt.int, note } = {}) {
+    const max = Math.max(1, ...rows.map((r) => r.value || 0));
+    if (!rows.length) return h('p', { class: 'muted' }, 'No data for this period.');
+    return h('ul', { class: 'bar-list' }, rows.map((r) => {
+      const fill = h('span', { class: 'bar-fill s1' });
+      fill.style.width = `${((r.value || 0) / max) * 100}%`;
+      return h('li', null,
+        h('span', { class: 'bar-name' }, r.label),
+        h('span', { class: 'bar-track', role: 'img', 'aria-label': `${r.label}: ${format(r.value)}` }, fill),
+        h('span', { class: 'bar-value' }, format(r.value), note ? h('span', { class: 'muted small' }, ` ${note(r)}`) : null));
+    }));
+  }
+
+  function meter(value, total) {
+    const fill = h('span', { class: 'meter-fill' });
+    fill.style.width = `${total ? Math.min(100, (value / total) * 100) : 0}%`;
+    return h('span', { class: 'meter', role: 'img', 'aria-label': `${value} of ${total}` }, fill);
+  }
+
+  function dataTable(caption, columns, rows) {
+    return h('details', { class: 'data-table' }, h('summary', null, 'Show data table'),
+      h('div', { class: 'table-wrap' }, h('table', null, h('caption', { class: 'sr-only' }, caption),
+        h('thead', null, h('tr', null, columns.map((c) => h('th', { scope: 'col', class: c.num ? 'num' : null }, c.label)))),
+        h('tbody', null, rows.map((r) => h('tr', null, columns.map((c) => h('td', { class: c.num ? 'num' : null }, c.render(r)))))))));
+  }
+
+  /** KPI tile: value plus change against the comparison period (arrow + text, never colour alone). */
+  function kpiTile({ label, kpi, format, kind = 'count', upIsGood = true, hero = false, previousLabel, note }) {
+    let delta = null;
+    if (kpi.previous !== null && kpi.previous !== undefined && kpi.value !== null && kpi.value !== undefined) {
+      const diff = kpi.value - kpi.previous;
+      let amount;
+      if (kind === 'rate') amount = `${Math.abs(diff * 100).toFixed(1)} pts`;
+      else if (kind === 'days') amount = `${Math.abs(diff).toFixed(1)} days`;
+      else amount = kpi.previous === 0 ? 'new' : `${Math.abs((diff / kpi.previous) * 100).toFixed(1)}%`;
+      const dir = diff > 0 ? 'up' : diff < 0 ? 'down' : 'flat';
+      const tone = dir === 'flat' ? 'flat' : (diff > 0) === upIsGood ? 'good' : 'bad';
+      const arrow = dir === 'up' ? '▲' : dir === 'down' ? '▼' : '■';
+      delta = h('div', { class: `delta ${tone}` },
+        h('span', { 'aria-hidden': 'true' }, `${arrow} `),
+        h('span', { class: 'sr-only' }, `${dir === 'up' ? 'Up' : dir === 'down' ? 'Down' : 'No change'} `),
+        dir === 'flat' ? 'No change' : amount,
+        h('span', { class: 'muted' }, ` vs ${previousLabel}: ${format(kpi.previous)}`));
+    }
+    return h('div', { class: `card stat${hero ? ' hero' : ''}` },
+      h('div', { class: 'label' }, label),
+      h('div', { class: 'value' }, format(kpi.value)),
+      delta || (note ? h('div', { class: 'delta flat' }, h('span', { class: 'muted' }, note)) : null));
+  }
+
+  function section(title, subtitle, ...content) {
+    return h('section', { class: 'dash-section' },
+      h('div', { class: 'section-head' }, h('h2', null, title), subtitle ? h('p', { class: 'muted small' }, subtitle) : null),
+      content);
+  }
+
+  function chartCard(title, subtitle, ...content) {
+    return h('div', { class: 'card chart-card' }, h('h3', null, title), subtitle ? h('p', { class: 'muted small' }, subtitle) : null, content);
+  }
+
+  // ---------------------------------------------------------------- Dashboard
+
   async function viewDashboard(main) {
-    const r = (await api('GET', '/api/reports/pipeline')).data;
-    const max = Math.max(1, ...Object.values(r.stages));
-    const stat = (label, value) => h('div', { class: 'card stat' }, h('div', { class: 'value' }, value), h('div', { class: 'label' }, label));
-    put(main, 
-      pageHead('Dashboard'),
-      h('div', { class: 'grid stats' },
-        stat('Active candidates', r.active_candidates),
-        stat('Applications (30 days)', r.applications_last_30_days),
-        stat('Open positions', r.positions.open),
-        stat('Avg. days to hire', r.avg_days_to_hire ?? '—'),
-        stat('Hire rate (closed)', r.hire_rate === null ? '—' : `${Math.round(r.hire_rate * 100)}%`)),
-      h('div', { class: 'grid two-col' },
-        h('div', { class: 'card' }, h('h2', null, 'Pipeline by stage'),
-          h('div', { class: 'funnel' }, Object.entries(r.stages).map(([stage, count]) => {
-            const bar = h('span');
-            bar.style.width = `${(count / max) * 100}%`;
-            return h('div', { class: 'funnel-row' }, h('div', null, labelize(stage)),
-              h('div', { class: 'funnel-bar', role: 'img', 'aria-label': `${labelize(stage)}: ${count}` }, bar),
-              h('div', { class: 'num' }, count));
-          }))),
-        h('div', null, h('h2', null, 'Departments'),
-          table([
-            { label: 'Department', render: (d) => d.name },
-            { label: 'Open positions', class: 'num', render: (d) => d.open_positions },
-            { label: 'Active candidates', class: 'num', render: (d) => d.active_candidates },
-            { label: 'Hires', class: 'num', render: (d) => d.hires },
-          ], r.departments, 'No departments yet.'))));
+    const departments = await loadAll('/api/departments');
+    const filters = { period: 'ytd', department_id: '' };
+    const body = h('div', { class: 'dash-body' });
+
+    const period = h('select', { 'aria-label': 'Period', onchange: (e) => { filters.period = e.target.value; load().catch(reportError); } });
+    const dept = h('select', { 'aria-label': 'Department', onchange: (e) => { filters.department_id = e.target.value; load().catch(reportError); } },
+      h('option', { value: '' }, 'All departments'), departments.map((d) => h('option', { value: d.id }, d.name)));
+
+    function setPeriodOptions(years) {
+      const current = new Date().getUTCFullYear();
+      const options = [['ytd', `${current} year to date`], ['last12', 'Last 12 months'],
+        ...years.filter((y) => y < current).sort((a, b) => b - a).map((y) => [`year:${y}`, String(y)]), ['all', 'All time']];
+      put(period, options.map(([v, label]) => { const o = h('option', { value: v }, label); if (v === filters.period) o.selected = true; return o; }));
+    }
+    setPeriodOptions([]);
+
+    async function load() {
+      body.classList.add('loading'); // keep the previous render while refetching
+      const qs = new URLSearchParams({ period: filters.period });
+      if (filters.department_id) qs.set('department_id', filters.department_id);
+      const d = (await api('GET', `/api/reports/analytics?${qs}`)).data;
+      setPeriodOptions(d.yearly.map((y) => y.year));
+      renderDashboard(body, d);
+      body.classList.remove('loading');
+    }
+
+    put(main,
+      pageHead('Hiring analytics'),
+      h('div', { class: 'toolbar filters' }, period, dept),
+      body);
+    await load();
+  }
+
+  function renderDashboard(body, d) {
+    const k = d.kpis;
+    const prev = d.period.previous_label;
+    const scope = d.department_id ? 'this department' : 'all departments';
+
+    // KPI row (period-scoped), then a current-state snapshot.
+    const kpis = h('div', { class: 'grid stats kpis' },
+      kpiTile({ label: 'Hires', kpi: k.hires, format: fmt.int, hero: true, previousLabel: prev }),
+      kpiTile({ label: 'Applications', kpi: k.applications, format: fmt.int, previousLabel: prev }),
+      kpiTile({ label: 'Average time to hire', kpi: k.avg_days_to_hire, format: fmt.days, kind: 'days', upIsGood: false, previousLabel: prev }),
+      kpiTile({ label: 'Offer acceptance', kpi: k.offer_acceptance_rate, format: fmt.pct, kind: 'rate', previousLabel: prev }),
+      kpiTile({ label: 'Average time to fill', kpi: k.avg_days_to_fill, format: fmt.days, kind: 'days', upIsGood: false, previousLabel: prev }),
+      kpiTile({ label: 'Hires per 100 applications', kpi: k.hires_per_100_applications, format: fmt.one, previousLabel: prev }),
+      kpiTile({ label: 'Positions filled', kpi: k.positions_filled, format: fmt.int, previousLabel: prev }),
+      kpiTile({ label: 'Open positions now', kpi: k.open_positions, format: fmt.int, note: `${fmt.int(k.active_candidates.value)} candidates in process` }));
+
+    // Year over year: one line per year, coloured by recency (current year = slot 1). Last 4 years.
+    const nowYear = new Date().getUTCFullYear();
+    const years = d.yearly.map((y) => y.year).filter((y) => nowYear - y < 4).sort((a, b) => b - a);
+    const byMonth = Object.fromEntries(d.monthly.map((m) => [m.month, m]));
+    const nowMonth = new Date().getUTCMonth(); // the current, incomplete month (0-11)
+    const yearSeries = (pick, cumulative) => years.map((y) => {
+      let run = 0;
+      const values = MONTHS.map((_, i) => {
+        if (y === nowYear && i >= nowMonth) return null;
+        const m = byMonth[`${y}-${String(i + 1).padStart(2, '0')}`];
+        const v = m ? m[pick] : 0;
+        run += v;
+        return cumulative ? run : v;
+      });
+      return { name: y === nowYear ? `${y} (to ${MONTHS[Math.max(0, nowMonth - 1)]})` : String(y), slot: nowYear - y + 1, values, year: y };
+    }).filter((se) => se.values.some((v) => v !== null));
+    const cumHires = yearSeries('hires', true);
+    const monthlyApps = yearSeries('applications', false);
+    const yoyTable = (series, caption) => dataTable(caption,
+      [{ label: 'Month', render: (r) => r.month }, ...series.map((se, i) => ({ label: String(se.year), num: true, render: (r) => fmt.int(r.values[i]) }))],
+      MONTHS.map((mo, i) => ({ month: mo, values: series.map((se) => se.values[i]) })));
+
+    const yearly = [...d.yearly].sort((a, b) => b.year - a.year);
+    const yearlyByYear = Object.fromEntries(d.yearly.map((y) => [y.year, y]));
+    const change = (y, key) => {
+      const p = yearlyByYear[y.year - 1];
+      // A year in progress is not comparable with a full year; the KPI tiles compare like for like.
+      if (!y.complete || !p || !p[key] || y[key] === null) return null;
+      const pct = ((y[key] - p[key]) / p[key]) * 100;
+      return h('span', { class: 'muted small' }, ` ${pct >= 0 ? '+' : '−'}${Math.abs(pct).toFixed(0)}%`);
+    };
+    const yearlyTable = h('div', { class: 'table-wrap' }, h('table', null,
+      h('caption', { class: 'sr-only' }, 'Year-over-year hiring comparison'),
+      h('thead', null, h('tr', null, ['Year', 'Applications', 'Hires', 'Hires per 100 apps', 'Avg. time to hire', 'Offer acceptance', 'Positions opened', 'Positions filled', 'Avg. time to fill']
+        .map((t, i) => h('th', { scope: 'col', class: i ? 'num' : null }, t)))),
+      h('tbody', null, yearly.map((y) => h('tr', null,
+        h('td', null, h('strong', null, String(y.year)), y.complete ? null : h('span', { class: 'muted small' }, ' to date')),
+        h('td', { class: 'num' }, fmt.int(y.applications), change(y, 'applications')),
+        h('td', { class: 'num' }, fmt.int(y.hires), change(y, 'hires')),
+        h('td', { class: 'num' }, fmt.one(y.hires_per_100_applications)),
+        h('td', { class: 'num' }, fmt.days(y.avg_days_to_hire)),
+        h('td', { class: 'num' }, fmt.pct(y.offer_acceptance_rate)),
+        h('td', { class: 'num' }, fmt.int(y.positions_opened)),
+        h('td', { class: 'num' }, fmt.int(y.positions_filled)),
+        h('td', { class: 'num' }, fmt.days(y.avg_days_to_fill)))))));
+
+    // Quarterly trend over all years: hires (columns) and time to hire (line) - two charts, never two axes.
+    const quarters = [];
+    d.monthly.forEach((m) => {
+      const q = `${m.month.slice(0, 4)} Q${Math.floor((Number(m.month.slice(5)) - 1) / 3) + 1}`;
+      let row = quarters[quarters.length - 1];
+      if (!row || row.q !== q) { row = { q, hires: 0, weighted: 0 }; quarters.push(row); }
+      row.hires += m.hires;
+      if (m.avg_days_to_hire !== null) row.weighted += m.avg_days_to_hire * m.hires;
+    });
+    quarters.forEach((q) => { q.days = q.hires ? Math.round((q.weighted / q.hires) * 10) / 10 : null; });
+    const nowQuarter = `${nowYear} Q${Math.floor(nowMonth / 3) + 1}`;
+    const lastInProgress = quarters.length > 0 && quarters[quarters.length - 1].q === nowQuarter;
+    const qLabels = quarters.map((q) => (q.q.endsWith('Q1') ? q.q.slice(0, 4) : q.q.slice(5)));
+    const qTitles = quarters.map((q, i) => (lastInProgress && i === quarters.length - 1 ? `${q.q} (in progress)` : q.q));
+
+    // Funnel for the period's applicant cohort.
+    const funnel = h('ul', { class: 'bar-list funnel-list' }, d.funnel.map((f) => {
+      const fill = h('span', { class: 'bar-fill s1' });
+      fill.style.width = `${d.funnel[0].reached ? (f.reached / d.funnel[0].reached) * 100 : 0}%`;
+      return h('li', null, h('span', { class: 'bar-name' }, labelize(f.stage)),
+        h('span', { class: 'bar-track', role: 'img', 'aria-label': `${labelize(f.stage)}: ${f.reached}` }, fill),
+        h('span', { class: 'bar-value' }, fmt.int(f.reached),
+          f.rate_from_previous === null ? null : h('span', { class: 'muted small' }, ` ${fmt.pct(f.rate_from_previous)} of previous`)));
+    }));
+
+    const deptRows = [...d.departments].sort((a, b) => b.hires - a.hires || b.applications - a.applications);
+    const sources = d.sources;
+    const positions = d.positions.items;
+
+    put(body,
+      h('p', { class: 'muted small period-note' }, `${d.period.label}${prev ? `, compared with ${prev}` : ''} · ${scope}`),
+      kpis,
+
+      section('Year over year', `Every year on record, ${scope}. Colours follow the year; the current year is blue.`,
+        h('div', { class: 'grid two-col' },
+          chartCard('Cumulative hires by month', 'Running total of hires through each year',
+            lineChart({ series: cumHires, xLabels: MONTHS, format: fmt.int, integer: true, endLabels: true, ariaLabel: 'Cumulative hires by month, one line per year' }),
+            yoyTable(cumHires, 'Cumulative hires by month and year')),
+          chartCard('Applications by month', 'Monthly applications received',
+            lineChart({ series: monthlyApps, xLabels: MONTHS, format: fmt.int, integer: true, endLabels: false, ariaLabel: 'Applications by month, one line per year' }),
+            yoyTable(monthlyApps, 'Applications by month and year'))),
+        h('h3', { class: 'table-title' }, 'Annual comparison'),
+        yearlyTable),
+
+      section('Trends by quarter', `All quarters on record, ${scope}`,
+        h('div', { class: 'grid two-col' },
+          chartCard('Hires per quarter', lastInProgress ? 'The faded final bar is the quarter in progress' : null,
+            columnChart({ values: quarters.map((q) => q.hires), xLabels: qLabels, xTitles: qTitles, format: fmt.int, integer: true, partialLast: lastInProgress, ariaLabel: 'Hires per quarter' }),
+            dataTable('Hires per quarter', [{ label: 'Quarter', render: (r) => (lastInProgress && r === quarters[quarters.length - 1] ? `${r.q} (in progress)` : r.q) }, { label: 'Hires', num: true, render: (r) => fmt.int(r.hires) }], quarters)),
+          chartCard('Average time to hire', 'Days from application to hire, by quarter of hire',
+            lineChart({ series: [{ name: 'Average days to hire', slot: 1, values: quarters.map((q) => q.days) }], xLabels: qLabels, xTitles: qTitles, format: fmt.days, ariaLabel: 'Average days to hire by quarter' }),
+            dataTable('Average time to hire by quarter', [{ label: 'Quarter', render: (r) => r.q }, { label: 'Average days', num: true, render: (r) => fmt.one(r.days) }], quarters)))),
+
+      section('By department', `${d.period.label}`,
+        h('div', { class: 'grid two-col' },
+          chartCard('Hires by department', null,
+            barList(deptRows.map((r) => ({ label: r.name, value: r.hires, apps: r.applications })), { note: (r) => `of ${fmt.int(r.apps)} applications` })),
+          chartCard('Hiring funnel', 'Of the people who applied in this period, how many reached each stage', funnel)),
+        h('div', { class: 'table-wrap' }, h('table', null, h('caption', { class: 'sr-only' }, 'Department performance'),
+          h('thead', null, h('tr', null, ['Department', 'Applications', 'Hires', 'Hires per 100 apps', 'Avg. time to hire', 'Offer acceptance', 'Open positions', 'In process']
+            .map((t, i) => h('th', { scope: 'col', class: i ? 'num' : null }, t)))),
+          h('tbody', null, deptRows.map((r) => h('tr', null,
+            h('td', null, h('strong', null, r.name)),
+            h('td', { class: 'num' }, fmt.int(r.applications)),
+            h('td', { class: 'num' }, fmt.int(r.hires)),
+            h('td', { class: 'num' }, fmt.one(r.hires_per_100_applications)),
+            h('td', { class: 'num' }, fmt.days(r.avg_days_to_hire)),
+            h('td', { class: 'num' }, fmt.pct(r.offer_acceptance_rate)),
+            h('td', { class: 'num' }, fmt.int(r.open_positions)),
+            h('td', { class: 'num' }, fmt.int(r.active_candidates)))))))),
+
+      section('By source', `${d.period.label}: where hires come from`,
+        h('div', { class: 'grid two-col' },
+          chartCard('Hires by source', null,
+            barList(sources.map((r) => ({ label: r.source, value: r.hires, rate: r.hires_per_100_applications })), { note: (r) => `${fmt.one(r.rate)} per 100 apps` })),
+          chartCard('Applications by source', null,
+            barList([...sources].sort((a, b) => b.applications - a.applications).map((r) => ({ label: r.source, value: r.applications })))))),
+
+      section('Positions', `${d.positions.total} position${d.positions.total === 1 ? '' : 's'} open during ${d.period.label.toLowerCase()}${d.positions.total > positions.length ? ` (showing ${positions.length})` : ''}`,
+        table([
+          { label: 'Position', render: (p) => [h('strong', null, p.title), h('div', { class: 'muted small' }, p.department)] },
+          // A position closed by reaching its headcount is a success, not a red "closed".
+          { label: 'Status', render: (p) => (p.filled_at && p.status === 'closed' ? badge('filled') : badge(p.status)) },
+          { label: 'Filled', render: (p) => h('div', { class: 'fill-cell' }, meter(p.hired, p.headcount), h('span', { class: 'small' }, `${p.hired} / ${p.headcount}`)) },
+          { label: 'Applicants', class: 'num', render: (p) => fmt.int(p.applicants) },
+          { label: 'In process', class: 'num', render: (p) => fmt.int(p.in_pipeline) },
+          { label: 'Opened', render: (p) => fmtDate(p.opened_at, false) },
+          { label: 'Time to fill', class: 'num', render: (p) => (p.days_to_fill !== null ? fmt.days(p.days_to_fill) : p.days_open !== null ? h('span', { class: 'muted' }, `open ${p.days_open} days`) : '—') },
+        ], positions, 'No positions were open in this period.')));
   }
 
   async function loadAll(path) {

@@ -1,5 +1,27 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- **Hiring analytics dashboard** (new home page) with period (year to date, last 12 months, a calendar
+  year, all time) and department filters. It has KPI tiles with change against the comparison period;
+  year-over-year cumulative hires and monthly applications; an annual comparison table; quarterly hires and
+  time-to-hire trends; department and source breakdowns; the stage funnel; and a positions table with fill
+  progress. Every chart has hover and keyboard tooltips and a data table, and uses a colour-blind-safe
+  palette validated for light and dark mode.
+- `GET /api/reports/analytics` (permission `reports.read`; aggregates only, no candidate PII).
+- Migration `002_analytics_indexes`.
+
+### Changed
+- `scripts/seed-dev.php` now generates realistic multi-year history (`--years`, `--reset`, `--seed`):
+  6 departments, about 8,000 applicants and 200+ hires over 3 years plus the current year to date.
+- The migrator treats "duplicate key/column name" errors as already applied, so `ALTER TABLE ... ADD INDEX`
+  migrations can be re-run safely after a partial failure.
+
+### Fixed
+- `scripts/deploy.sh --build` tagged local builds with the release version from `APP_VERSION`, shadowing
+  the published images locally; local builds are now tagged `local`.
+
 ## 1.0.1 — 2026-11-29
 
 ### Changed

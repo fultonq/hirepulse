@@ -37,7 +37,8 @@ if [ "$mode" = pull ]; then
     exit 1
   fi
 else
-  export APP_VERSION="${APP_VERSION:-local}"
+  # Never tag a local build with a release version: it would shadow the published image.
+  export APP_VERSION=local
 fi
 
 COMPOSE="docker compose -f docker-compose.prod.yml"
