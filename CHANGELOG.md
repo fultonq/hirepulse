@@ -10,11 +10,19 @@
   progress. Every chart has hover and keyboard tooltips and a data table, and uses a colour-blind-safe
   palette validated for light and dark mode.
 - `GET /api/reports/analytics` (permission `reports.read`; aggregates only, no candidate PII).
+- **Time to fill & bottlenecks page** and `GET /api/reports/time-to-fill`. It covers:
+  - positions filled after 90+ days or still open after 90+ days;
+  - departments by time to fill, with how many positions took 90+ days;
+  - position types averaging more than 30 days;
+  - time-to-hire split into step waits attributed to HR, HR manager and HRMIS (overall and per department);
+  - candidates stalled in a stage.
+  Thresholds are configurable per request.
 - Migration `002_analytics_indexes`.
 
 ### Changed
 - `scripts/seed-dev.php` now generates realistic multi-year history (`--years`, `--reset`, `--seed`):
-  6 departments, about 8,000 applicants and 200+ hires over 3 years plus the current year to date.
+  6 departments, about 8,000 applicants and 200+ hires over 3 years plus the current year to date,
+  with department-specific bottlenecks, requisition posting delays and hard-to-fill roles.
 - The migrator treats "duplicate key/column name" errors as already applied, so `ALTER TABLE ... ADD INDEX`
   migrations can be re-run safely after a partial failure.
 

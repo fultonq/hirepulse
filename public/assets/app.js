@@ -371,6 +371,7 @@
 
   const routes = {
     dashboard: { title: 'Analytics', perm: 'reports.read', render: viewDashboard },
+    'time-to-fill': { title: 'Time to fill', perm: 'reports.read', render: viewTimeToFill },
     positions: { title: 'Positions', perm: 'positions.read', render: viewPositions },
     candidates: { title: 'Candidates', perm: 'candidates.read', render: viewCandidates },
     departments: { title: 'Departments', perm: 'departments.read', render: viewDepartments },
@@ -669,10 +670,10 @@
   }
 
   /** Ranked horizontal bars (one hue) with the figure printed beside each bar. */
-  function barList(rows, { format = fmt.int, note } = {}) {
+  function barList(rows, { format = fmt.int, note, wide = false } = {}) {
     const max = Math.max(1, ...rows.map((r) => r.value || 0));
     if (!rows.length) return h('p', { class: 'muted' }, 'No data for this period.');
-    return h('ul', { class: 'bar-list' }, rows.map((r) => {
+    return h('ul', { class: `bar-list${wide ? ' wide' : ''}` }, rows.map((r) => {
       const fill = h('span', { class: 'bar-fill s1' });
       fill.style.width = `${((r.value || 0) / max) * 100}%`;
       return h('li', null,
@@ -916,6 +917,186 @@
           { label: 'Opened', render: (p) => fmtDate(p.opened_at, false) },
           { label: 'Time to fill', class: 'num', render: (p) => (p.days_to_fill !== null ? fmt.days(p.days_to_fill) : p.days_open !== null ? h('span', { class: 'muted' }, `open ${p.days_open} days`) : '—') },
         ], positions, 'No positions were open in this period.')));
+  }
+
+  // ---------------------------------------------------------------- Time to fill & bottlenecks
+
+  const STAGE_SLOTS = { posting: 1, applied: 2, screening: 3, interview: 4, offer: 5 };
+
+  /**
+   * Horizontal stacked bars on one shared scale: one row per entity, one segment per stage
+   * (2px surface gaps), the value printed inside a segment only where it fits, a legend,
+   * and a hover/focus tooltip per segment.
+   */
+  function stackedBars(rows, stages, { format = fmt.one, unit = 'days' } = {}) {
+    const max = Math.max(1, ...rows.map((r) => stages.reduce((sum, st) => sum + (r.values[st.key] || 0), 0)));
+    const host = h('div', { class: 'stacked' });
+    const tip = h('div', { class: 'chart-tip', hidden: true });
+    const list = h('ul', { class: 'stacked-list' }, rows.map((r) => {
+      const total = stages.reduce((sum, st) => sum + (r.values[st.key] || 0), 0);
+      const track = h('span', { class: 'stacked-track', role: 'img', 'aria-label': `${r.label}: ${stages.map((st) => `${st.label} ${format(r.values[st.key])} ${unit}`).join(', ')}` });
+      const fillWrap = h('span', { class: 'stacked-fill' });
+      fillWrap.style.width = `${(total / max) * 100}%`;
+      stages.forEach((st) => {
+        const v = r.values[st.key] || 0;
+        if (v <= 0) return;
+        const seg = h('span', { class: `seg s${STAGE_SLOTS[st.key]}`, tabindex: 0 });
+        seg.style.flexGrow = String(v);
+        const label = h('span', { class: 'seg-label' }, format(v));
+        seg.append(label);
+        const show = () => {
+          put(tip, h('div', { class: 'tip-title' }, r.label),
+            h('div', { class: 'tip-row' }, h('span', { class: `key-rect s${STAGE_SLOTS[st.key]}`, 'aria-hidden': 'true' }),
+              h('strong', null, `${format(v)} ${unit}`), h('span', { class: 'muted' }, `${st.label} · ${st.owner}`)));
+          tip.hidden = false;
+          const hb = host.getBoundingClientRect();
+          const sb = seg.getBoundingClientRect();
+          tip.style.left = `${Math.max(tip.offsetWidth / 2, Math.min(hb.width - tip.offsetWidth / 2, sb.left - hb.left + sb.width / 2))}px`;
+          tip.style.top = `${sb.top - hb.top - 6}px`;
+        };
+        seg.addEventListener('pointerenter', show);
+        seg.addEventListener('focus', show);
+        seg.addEventListener('pointerleave', () => { tip.hidden = true; });
+        seg.addEventListener('blur', () => { tip.hidden = true; });
+        fillWrap.append(seg);
+      });
+      track.append(fillWrap);
+      return h('li', null, h('span', { class: 'bar-name' }, r.label), track, h('span', { class: 'bar-value' }, `${format(total)} ${unit}`));
+    }));
+    put(host, list, tip);
+    // Hide inside-labels that don't fit their segment (never clip a number).
+    requestAnimationFrame(() => host.querySelectorAll('.seg').forEach((seg) => {
+      const label = seg.querySelector('.seg-label');
+      if (label && label.scrollWidth + 8 > seg.clientWidth) label.hidden = true;
+    }));
+    return h('div', null,
+      h('ul', { class: 'legend', 'aria-label': 'Legend' }, stages.map((st) => h('li', null,
+        h('span', { class: `key-rect s${STAGE_SLOTS[st.key]}`, 'aria-hidden': 'true' }), `${st.label} (${st.owner})`))),
+      host);
+  }
+
+  function flag(text) {
+    return h('span', { class: 'badge pending' }, h('span', { 'aria-hidden': 'true' }, '⚠ '), text);
+  }
+
+  async function viewTimeToFill(main) {
+    const departments = await loadAll('/api/departments');
+    const filters = { period: 'all', department_id: '' };
+    const body = h('div', { class: 'dash-body' });
+    const period = h('select', { 'aria-label': 'Period', onchange: (e) => { filters.period = e.target.value; load().catch(reportError); } });
+    const dept = h('select', { 'aria-label': 'Department', onchange: (e) => { filters.department_id = e.target.value; load().catch(reportError); } },
+      h('option', { value: '' }, 'All departments'), departments.map((d) => h('option', { value: d.id }, d.name)));
+    const current = new Date().getUTCFullYear();
+    put(period, [['all', 'All time'], ['ytd', `${current} year to date`], ['last12', 'Last 12 months'],
+      ...[1, 2, 3].map((n) => [`year:${current - n}`, String(current - n)])].map(([v, label]) => {
+      const o = h('option', { value: v }, label);
+      if (v === filters.period) o.selected = true;
+      return o;
+    }));
+
+    async function load() {
+      body.classList.add('loading');
+      const qs = new URLSearchParams({ period: filters.period });
+      if (filters.department_id) qs.set('department_id', filters.department_id);
+      const d = (await api('GET', `/api/reports/time-to-fill?${qs}`)).data;
+      renderTimeToFill(body, d);
+      body.classList.remove('loading');
+    }
+
+    put(main, pageHead('Time to fill & bottlenecks'), h('div', { class: 'toolbar filters' }, period, dept), body);
+    await load();
+  }
+
+  function renderTimeToFill(body, d) {
+    const t = d.thresholds;
+    const s = d.summary;
+    const scope = d.department_id ? 'this department' : 'all departments';
+    const stageMeta = d.stages.map((st) => ({ key: st.stage, label: st.label, owner: st.owner_label }));
+    const tile = (label, value, note, hero = false, text = false) => h('div', { class: `card stat${hero ? ' hero' : ''}${text ? ' text' : ''}` },
+      h('div', { class: 'label' }, label), h('div', { class: 'value' }, value),
+      note ? h('div', { class: 'delta flat' }, h('span', { class: 'muted' }, note)) : null);
+    const pctOf = (n, total) => (total ? ` (${Math.round((n / total) * 100)}%)` : '');
+
+    const ownerRows = [...d.owners].sort((a, b) => b.avg_days - a.avg_days);
+    const deptStages = d.departments.filter((x) => x.count > 0 || Object.values(x.stage_avg_days).some((v) => v !== null));
+
+    put(body,
+      h('p', { class: 'muted small period-note' },
+        `${d.period.label} · ${scope} · thresholds: ${t.long_days}+ days for positions and departments, more than ${t.type_days} days for position types, stalled after ${t.stall_days} days in a stage`),
+
+      h('div', { class: 'grid stats kpis' },
+        tile(`Positions filled in ${t.long_days}+ days`, fmt.int(s.filled_over_long), `of ${fmt.int(s.positions_filled)} filled${pctOf(s.filled_over_long, s.positions_filled)}`, true),
+        tile(`Open ${t.long_days}+ days now`, fmt.int(s.open_over_long), 'still unfilled'),
+        tile(`Departments averaging ${t.long_days}+ days`, fmt.int(s.departments_avg_over_long), `of ${d.departments.length} departments`),
+        tile(`Position types averaging over ${t.type_days} days`, fmt.int(s.types_avg_over_type_days), `of ${fmt.int(s.types_with_fills)} types filled`),
+        tile('Average time to fill', fmt.days(s.avg_days_to_fill), `median ${fmt.days(s.median_days_to_fill)}`),
+        tile('Biggest bottleneck', s.bottleneck.slowest_stage_label || '—',
+          s.bottleneck.slowest_owner_label ? `${s.bottleneck.slowest_owner_label} · ${fmt.days(s.bottleneck.slowest_days)} on average` : null, false, true)),
+
+      section('Where the time goes', `Average wait in each step for the ${fmt.int(s.hires_analysed)} hires in ${d.period.label.toLowerCase()}, attributed to the owner of the next action. Posting is measured per position opened in the period.`,
+        h('div', { class: 'grid two-col' },
+          chartCard('Waiting time by owner', 'Sum of the average waits in the steps each owner is responsible for',
+            barList(ownerRows.map((o) => ({ label: o.label, value: o.avg_days, share: o.share, stalled: o.stalled })),
+              { format: fmt.days, wide: true, note: (r) => `${r.share === null ? '' : `${Math.round(r.share * 100)}%`}${r.stalled ? ` · ${r.stalled} stalled now` : ''}` })),
+          chartCard('Average wait per step', 'All hires in the period',
+            stackedBars([{ label: 'All hires', values: Object.fromEntries(d.stages.map((st) => [st.stage, st.avg])) }], stageMeta),
+            h('div', { class: 'table-wrap compact' }, h('table', null, h('caption', { class: 'sr-only' }, 'Stage durations'),
+              h('thead', null, h('tr', null, ['Step', 'Owner', 'Average', 'Median', '90th pct', 'Share'].map((x, i) => h('th', { scope: 'col', class: i > 1 ? 'num' : null }, x)))),
+              h('tbody', null, d.stages.map((st) => h('tr', { class: st.stage === s.bottleneck.slowest_stage ? 'highlight' : null },
+                h('td', null, h('span', { class: `key-rect s${STAGE_SLOTS[st.stage]}`, 'aria-hidden': 'true' }), ` ${st.label}`),
+                h('td', null, st.owner_label),
+                h('td', { class: 'num' }, fmt.one(st.avg)),
+                h('td', { class: 'num' }, fmt.one(st.median)),
+                h('td', { class: 'num' }, fmt.one(st.p90)),
+                h('td', { class: 'num' }, st.share === null ? '—' : `${Math.round(st.share * 100)}%`)))))))),
+        chartCard('Where each department loses time', 'Average days per step; the longest segment is that department\'s bottleneck',
+          stackedBars(deptStages.map((x) => ({ label: x.name, values: x.stage_avg_days })), stageMeta),
+          dataTable('Average days per step by department',
+            [{ label: 'Department', render: (x) => x.name }, ...stageMeta.map((st) => ({ label: st.label, num: true, render: (x) => fmt.one(x.stage_avg_days[st.key]) })),
+              { label: 'Bottleneck', render: (x) => x.slowest_stage_label ? `${x.slowest_stage_label} (${x.slowest_owner_label})` : '—' }],
+            deptStages))),
+
+      section(`Stalled right now`, `Candidates in process who have waited more than ${t.stall_days} days in their current stage (${fmt.int(s.stalled_candidates)} of ${fmt.int(s.active_candidates)} in process, ${scope})`,
+        s.stalled_candidates === 0 ? h('p', { class: 'muted' }, 'No candidates are stalled.')
+          : table([
+            { label: 'Waiting in', render: (x) => x.label },
+            { label: 'Waiting on', render: (x) => x.owner_label },
+            { label: 'Candidates', class: 'num', render: (x) => fmt.int(x.count) },
+            { label: 'Average wait', class: 'num', render: (x) => fmt.days(x.avg_days) },
+            { label: 'Longest wait', class: 'num', render: (x) => fmt.days(x.oldest_days) },
+          ], d.stalled.filter((x) => x.count > 0))),
+
+      section('Departments', `Time from opening a position to filling it, ${d.period.label.toLowerCase()}`,
+        table([
+          { label: 'Department', render: (x) => [h('strong', null, x.name), x.avg_over_long ? [' ', flag(`${t.long_days}+ day average`)] : null] },
+          { label: 'Filled', class: 'num', render: (x) => fmt.int(x.count) },
+          { label: 'Average', class: 'num', render: (x) => fmt.days(x.avg) },
+          { label: 'Median', class: 'num', render: (x) => fmt.days(x.median) },
+          { label: 'Longest', class: 'num', render: (x) => fmt.days(x.max) },
+          { label: `Filled in ${t.long_days}+ days`, class: 'num', render: (x) => (x.over_long ? h('strong', null, `${x.over_long}${pctOf(x.over_long, x.count)}`) : '0') },
+          { label: `Open ${t.long_days}+ days`, class: 'num', render: (x) => fmt.int(x.open_over_long) },
+          { label: 'Bottleneck', render: (x) => (x.slowest_stage_label ? [x.slowest_stage_label, h('div', { class: 'muted small' }, `${x.slowest_owner_label} · ${fmt.days(x.slowest_days)}`)] : '—') },
+        ], d.departments, 'No departments.')),
+
+      section('Position types', `Average time to fill by job title; flagged when it exceeds ${t.type_days} days`,
+        table([
+          { label: 'Position type', render: (x) => [h('strong', null, x.title), x.avg_over_type_days ? [' ', flag(`over ${t.type_days} days`)] : null, h('div', { class: 'muted small' }, x.departments.join(', '))] },
+          { label: 'Filled', class: 'num', render: (x) => fmt.int(x.count) },
+          { label: 'Average', class: 'num', render: (x) => fmt.days(x.avg) },
+          { label: 'Median', class: 'num', render: (x) => fmt.days(x.median) },
+          { label: 'Longest', class: 'num', render: (x) => fmt.days(x.max) },
+          { label: `Over ${t.type_days} days`, class: 'num', render: (x) => `${x.over_type_days} of ${x.count}` },
+        ], d.position_types, 'No positions were filled in this period.')),
+
+      section(`Positions taking ${t.long_days} days or more`, `${fmt.int(d.slow_positions_total)} position${d.slow_positions_total === 1 ? '' : 's'}: filled in the period after ${t.long_days}+ days, or still open after ${t.long_days}+ days`,
+        table([
+          { label: 'Position', render: (x) => [h('strong', null, x.title), h('div', { class: 'muted small' }, x.department)] },
+          { label: 'State', render: (x) => (x.state === 'filled' ? badge('filled') : badge(x.status || 'open')) },
+          { label: 'Opened', render: (x) => fmtDate(x.opened_at, false) },
+          { label: 'Filled', render: (x) => (x.filled_at ? fmtDate(x.filled_at, false) : h('span', { class: 'muted' }, `${x.in_process} in process`)) },
+          { label: 'Days', class: 'num', render: (x) => h('strong', null, fmt.one(x.days)) },
+          { label: 'Slowest step', render: (x) => (x.slowest_stage_label ? [x.slowest_stage_label, h('div', { class: 'muted small' }, `${x.slowest_owner_label} · ${fmt.days(x.slowest_days)}`)] : '—') },
+        ], d.slow_positions, `No positions took ${t.long_days} days or more in this period.`)));
   }
 
   async function loadAll(path) {

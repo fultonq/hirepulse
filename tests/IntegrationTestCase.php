@@ -144,6 +144,32 @@ abstract class IntegrationTestCase extends TestCase
         return (int) Database::connection()->lastInsertId();
     }
 
+    /**
+     * Insert a candidate with an explicit dated path: list of [stage, 'Y-m-d'] (all at 12:00 UTC).
+     */
+    protected function candidateWithPath(int $positionId, string $source, array $path): int
+    {
+        static $n = 0;
+        $n++;
+        $db = Database::connection();
+        [$lastStage, $lastDate] = end($path);
+        $db->prepare(
+            'INSERT INTO candidates (position_id, first_name, last_name, email, source, current_stage, stage_entered_at, created_at) '
+            . 'VALUES (:p, :f, :l, :e, :s, :st, :se, :c)'
+        )->execute([
+            'p' => $positionId, 'f' => 'Path', 'l' => "Candidate{$n}", 'e' => "path{$n}@example.test", 's' => $source,
+            'st' => $lastStage, 'se' => "{$lastDate} 12:00:00", 'c' => "{$path[0][1]} 12:00:00",
+        ]);
+        $id = (int) $db->lastInsertId();
+        $from = null;
+        foreach ($path as [$stage, $date]) {
+            $db->prepare('INSERT INTO stage_events (candidate_id, from_stage, to_stage, entered_at) VALUES (:c, :f, :t, :at)')
+                ->execute(['c' => $id, 'f' => $from, 't' => $stage, 'at' => "{$date} 12:00:00"]);
+            $from = $stage;
+        }
+        return $id;
+    }
+
     protected function createPosition(int $departmentId, string $status = 'open', ?int $managerId = null): int
     {
         Database::connection()->prepare(

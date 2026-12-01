@@ -74,6 +74,28 @@ period and department:
 - **Quarterly trends** in hires and time to hire; **department** and **source** breakdowns; the **stage funnel**;
   and every **position** open during the period with fill progress and time to fill.
 
+The **Time to fill** page answers *which positions, departments and job types are slow, and where the
+time goes*:
+
+- positions filled after **90+ days** or still open after 90+ days, with the step that held each one up;
+- departments by time to fill (how many of their positions took 90+ days, and whether the average is 90+);
+- position types (job titles) whose average time to fill exceeds **30 days**;
+- **bottlenecks**: the time-to-hire of the period's hires split into the wait at each step, attributed
+  to the owner of the next action, overall and per department; plus candidates **stalled** more than 14
+  days in their current stage.
+
+| Wait | Owner |
+|---|---|
+| Position opened → first application (publishing & distribution) | HRMIS |
+| Applied → screening (application review) | HR (recruiters) |
+| Screening → interview (shortlist & scheduling) | HR manager / hiring manager |
+| Interview → offer (decision & offer approval) | HR manager / hiring manager |
+| Offer → hired (offer paperwork, acceptance, onboarding record) | HR (recruiters) |
+
+This attribution is a model of a typical process: edit `TimeToFillController::STAGES` to match yours.
+Thresholds can be changed per request (`long_days`, `type_days`, `stall_days` on
+`GET /api/reports/time-to-fill`).
+
 Definitions: a hire is dated by its move to *hired*; time to hire runs from application to hire; offer
 acceptance is hires ÷ (hires + offers that ended rejected or withdrawn); a position is filled when the
 hire that reaches its headcount happens; time to fill runs from the position's creation to that hire.
@@ -160,6 +182,7 @@ All endpoints are JSON under `/api`. Unsafe methods require the `X-CSRF-Token` h
 | `GET/POST /api/users`, `GET/PATCH /api/users/{id}`, `POST /api/users/{id}/password` | Administration. |
 | `GET/POST /api/role-requests`, `POST /api/role-requests/{id}/{approve,reject}` | Four-eyes role changes. |
 | `GET /api/reports/analytics?period=ytd\|last12\|all\|year:YYYY&department_id=N` | KPIs vs the comparison period, monthly/yearly trends, funnel, and breakdowns by department, position and source (aggregates only, no PII). |
+| `GET /api/reports/time-to-fill?period=…&department_id=N&long_days=90&type_days=30&stall_days=14` | Slow positions, departments and position types; stage bottlenecks attributed to HR, HR manager and HRMIS; stalled candidates. |
 | `GET /api/audit`, `GET /api/reports/pipeline`, `GET /api/meta` | Audit trail, current pipeline snapshot, reference data. |
 
 ## Project layout

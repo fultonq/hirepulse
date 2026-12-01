@@ -13,6 +13,7 @@ use App\Controllers\PositionController;
 use App\Controllers\ReportController;
 use App\Controllers\RoleApprovalController;
 use App\Controllers\TemplateController;
+use App\Controllers\TimeToFillController;
 use App\Controllers\UserController;
 use App\Core\Router;
 
@@ -63,4 +64,5 @@ return static function (Router $r): void {
     $r->get('/api/audit', [AuditController::class, 'index'], ['permission' => 'audit.read']);
     $r->get('/api/reports/pipeline', [ReportController::class, 'pipeline'], ['permission' => 'reports.read']);
     $r->get('/api/reports/analytics', [AnalyticsController::class, 'analytics'], ['permission' => 'reports.read']);
+    $r->get('/api/reports/time-to-fill', [TimeToFillController::class, 'timeToFill'], ['permission' => 'reports.read']);
 };

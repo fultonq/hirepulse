@@ -17,7 +17,9 @@ declare(strict_types=1);
  * a dated stage event) and models a growing company: more requisitions and applicants each
  * year, a faster process (shorter time to hire) and improving offer acceptance, seasonal
  * hiring peaks, a warm-up quarter so the first year starts with pipelines already in flight,
- * department-specific hiring pace (engineering and product roles take longer to fill), a share
+ * department-specific hiring pace and stage bottlenecks (e.g. long engineering interview loops,
+ * slow offer paperwork in finance, an HR review backlog for high-volume roles), requisition
+ * posting delays, a share
  * of hard-to-fill requisitions that stay open for months,
  * positions that close when their headcount is filled, a few cancelled or
  * on-hold requisitions, and source quality differences (referrals convert best).
@@ -91,6 +93,7 @@ function dt(int $ts): string
 
 $departments = [
     'Engineering' => [
+        'stage_pace' => ['screening' => 1.2, 'interview' => 1.6], // take-home tasks, multi-round technical loops
         'pace' => 1.35,
         'desc' => 'Platform, product engineering, data and reliability.',
         'reqs' => 9, 'apps' => 40,
@@ -98,30 +101,35 @@ $departments = [
             'Site Reliability Engineer' => 2, 'Data Engineer' => 2, 'QA Engineer' => 1, 'Engineering Manager' => 1],
     ],
     'Product & Design' => [
+        'stage_pace' => ['screening' => 1.1, 'interview' => 1.4], // portfolio reviews
         'pace' => 1.25,
         'desc' => 'Product management, design and user research.',
         'reqs' => 3, 'apps' => 34,
         'roles' => ['Product Manager' => 3, 'Senior Product Manager' => 1, 'Product Designer' => 2, 'UX Researcher' => 1],
     ],
     'Sales' => [
+        'stage_pace' => ['screening' => 0.8, 'interview' => 0.8, 'offer' => 0.9], // fast, high-tempo process
         'pace' => 0.95,
         'desc' => 'New business, sales development and solutions engineering.',
         'reqs' => 7, 'apps' => 30,
         'roles' => ['Account Executive' => 5, 'Sales Development Representative' => 5, 'Solutions Engineer' => 2, 'Sales Manager' => 1],
     ],
     'Customer Success' => [
+        'stage_pace' => ['applied' => 2.6, 'interview' => 0.8, 'offer' => 0.9], // high application volume backs up HR review
         'pace' => 0.9,
         'desc' => 'Onboarding, account management and support.',
         'reqs' => 5, 'apps' => 28,
         'roles' => ['Customer Success Manager' => 4, 'Support Specialist' => 5, 'Implementation Consultant' => 2],
     ],
     'Marketing' => [
+        'stage_pace' => ['screening' => 2.0, 'interview' => 0.9], // hiring managers slow to schedule interviews
         'pace' => 1.05,
         'desc' => 'Brand, content, growth and product marketing.',
         'reqs' => 3, 'apps' => 36,
         'roles' => ['Content Marketing Manager' => 2, 'Growth Marketing Manager' => 2, 'Product Marketing Manager' => 2, 'Marketing Designer' => 1],
     ],
     'Finance & People' => [
+        'stage_pace' => ['interview' => 0.9, 'offer' => 3.2], // slow offer paperwork, background checks and HRMIS onboarding
         'pace' => 1.15,
         'desc' => 'Finance, accounting, people operations and talent acquisition.',
         'reqs' => 2, 'apps' => 26,
@@ -205,13 +213,16 @@ try {
                 // Hard-to-fill requisitions (senior/specialist): slower process, applicants trickle in.
                 $hard = rnd() < 0.12;
                 $reqSpeed = $speed * ($hard ? 1.9 : 1.0);
+                $sp = $cfg['stage_pace'] + ['applied' => 1.0, 'screening' => 1.0, 'interview' => 1.0, 'offer' => 1.0];
+                // Requisition approval / publishing delay before applications can arrive (improves over time).
+                $postingDelay = (rnd() < 0.18 ? between(6, 20) : between(0.3, 3)) * max(0.55, 1 - 0.12 * $i);
                 $arrivalMean = $hard ? 32 : 17;
 
                 // Applications arrive mostly in the first weeks after the posting opens.
                 $applicantCount = max(6, (int) round($cfg['apps'] * $applicantBoost * $headcount ** 0.75 * between(0.65, 1.35)));
                 $applications = [];
                 for ($a = 0; $a < $applicantCount; $a++) {
-                    $applied = workHours($opened + (int) (min($hard ? 140 : 80, -log(max(1e-6, rnd())) * $arrivalMean) * $day));
+                    $applied = workHours($opened + (int) (($postingDelay + min($hard ? 140 : 80, -log(max(1e-6, rnd())) * $arrivalMean)) * $day));
                     if ($applied <= $now && $applied >= $historyStart) {
                         $applications[] = ['applied' => $applied, 'source' => (string) pick($sourceShare)];
                     }
@@ -253,11 +264,11 @@ try {
                         $events[] = [$from, $to, $t, $note];
                     };
                     if ($outcome[$k] === 'hire' || $outcome[$k] === 'decline') {
-                        $advance('applied', 'screening', 3, 12);
-                        $advance('screening', 'interview', 7, 21);
-                        $advance('interview', 'offer', 10, 28);
+                        $advance('applied', 'screening', 3 * $sp['applied'], 12 * $sp['applied']);
+                        $advance('screening', 'interview', 7 * $sp['screening'], 21 * $sp['screening']);
+                        $advance('interview', 'offer', 10 * $sp['interview'], 28 * $sp['interview']);
                         if ($outcome[$k] === 'hire') {
-                            $advance('offer', 'hired', 3, 10, 'Offer accepted');
+                            $advance('offer', 'hired', 3 * $sp['offer'], 10 * $sp['offer'], 'Offer accepted');
                             $hireTimes[] = $t;
                         } else {
                             rnd() < 0.7
@@ -268,10 +279,10 @@ try {
                         $depth = rnd() < 0.36 ? (rnd() < 0.40 ? 2 : 1) : 0; // 0 applied, 1 screening, 2 interview
                         $stages = ['applied', 'screening', 'interview'];
                         if ($depth >= 1) {
-                            $advance('applied', 'screening', 2, 9);
+                            $advance('applied', 'screening', 2 * $sp['applied'], 9 * $sp['applied']);
                         }
                         if ($depth >= 2) {
-                            $advance('screening', 'interview', 5, 14);
+                            $advance('screening', 'interview', 5 * $sp['screening'], 14 * $sp['screening']);
                         }
                         $end = rnd() < 0.14 ? 'withdrawn' : 'rejected';
                         $advance($stages[$depth], $end, 2, 12);
