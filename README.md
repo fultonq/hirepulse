@@ -217,5 +217,6 @@ tests/            dependency-free runner, unit and integration suites, static ch
 docs/             production readiness checklist and revision notes
 ```
 
-See [SECURITY.md](SECURITY.md) for the security model and [docs/PRODUCTION_CHECKLIST.md](docs/PRODUCTION_CHECKLIST.md)
-for the go-live checklist.
+See [docs/system.md](docs/system.md) for how the system works (workflows, file-by-file reference, how to make
+changes), [SECURITY.md](SECURITY.md) for the security model and
+[docs/PRODUCTION_CHECKLIST.md](docs/PRODUCTION_CHECKLIST.md) for the go-live checklist.
